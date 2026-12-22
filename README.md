@@ -57,18 +57,20 @@ All three arms used the exact same `SEED=42` batch stream (`70.3%` FineWeb-Edu +
 1. The **9:3 `O(1)` STP + DualExpScan + CA3 backbone beat a full 12-layer Transformer on unseen multi-step math (`76.67%` vs `70.00%`, `+8/120`)** and tied it on Math PPL (`1.249`), with a **4× smaller KV cache**.
 2. Replacing dense SwiGLU with coarse 6-level discrete spiking alone cost `-38.3%` on exact arithmetic carries in exchange for `63.7%` true cortical silence.
 
-### 3. `BioBrain-Hybrid-50M-1B` Full-Split Standard Benchmarks (`1.00B` tokens, 9.64h on 1 GPU)
-Corpus: `84.4%` FineWeb-Edu + `15.6%` FineMath-4plus (100% real text, zero synthetic templates). Zero-noise full-split evaluation (`results/hybrid_swiglu_50m_1B_full_eval.json`):
+### 3. `BioBrain-Hybrid-50M-1B` 100%-Full-Split Standard Benchmarks (`1.00B` tokens, 9.64h on 1 GPU)
+Corpus: `84.4%` FineWeb-Edu + `15.6%` FineMath-4plus (100% real text, zero synthetic templates). Zero-subsampling full-split evaluation (`results/hybrid_swiglu_50m_1B_full_eval.json`, every item in every split):
 
-| Model | Params | Tokens | **PIQA** | **ARC-Easy** | **SciQ** *(w/ sup)* | **HellaSwag** | **LAMBADA** |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **`BioBrain-Hybrid-50M`** | **`50.4M`** | **`1.0B`** | **`58.49%`** | **`44.57%`** | **`66.00%`** *(67.1% norm)* | **`31.15%`** | `16.38%` |
-| `Cerebras-GPT-111M` | `111M` | `2.2B` | `58.1%` | `34.9%` | `55.9%` | `27.2%` | `19.4%` |
-| `Pythia-70M` | `70M` | `300B` | `59.5%` | `37.4%` | `60.1%` | *~27%* | `18.5%` |
-| `Pythia-160M` | `160M` | `300B` | `61.4%` | `43.2%` | — | `30.2%` | `33.0%` |
-| `GPT-2 Small` | `124M` | `~40B` | `62.1–62.9%` | `44.2%` | `73.3%` | `31.3–31.4%` | `31.0–32.6%` |
+| Model | Params | Tokens | **PIQA** (`1,838`) | **ARC-Easy** (`2,376`) | **SciQ** *(w/ sup, `1,000`)* | **HellaSwag** (`10,042`) | **LAMBADA** (`5,153`) | **WinoGrande** (`1,267`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`BioBrain-Hybrid-50M`** | **`50.4M`** | **`1.0B`** | **`58.22%`** | **`44.49%`** | **`65.90%`** *(67.1% norm)* | `26.84%` *(norm)* | `16.34%` | `51.54%` |
+| `Cerebras-GPT-111M` | `111M` | `2.2B` | `58.1%` | `34.9%` | `55.9%` | `27.2%` | `19.4%` | — |
+| `Pythia-70M` | `70M` | `300B` | `59.5%` | `37.4%` | `60.1%` | *~27%* | `18.5%` | `51.1%` |
+| `Pythia-160M` | `160M` | `300B` | `61.4%` | `43.2%` | — | `30.2%` | `33.0%` | `51.9%` |
+| `GPT-2 Small` | `124M` | `~40B` | `62.1–62.9%` | `44.2%` | `73.3%` | `31.3–31.4%` | `31.0–32.6%` | `51.6%` |
 
-*(Published reference scores from the Pythia, Cerebras-GPT, Mamba, and EleutherAI harness tables. Next refresh will publish 100%-full-split 10-task scores — including all `10,042` HellaSwag, `1,267` WinoGrande, `500` OpenBookQA, and `3,270` BoolQ items — for both `1.0B` and `3.0B` once Stage 2 completes.)*
+Additional full-split scores (near-chance benchmarks expected at `50M @ 1B`): **ARC-Challenge** (`1,172`): `23.38%` `acc_norm` (`18.17%` `acc`), **OpenBookQA** (`500`): `24.20%` `acc_norm` (`13.40%` `acc`), **BoolQ** (`3,270`): `48.01%`, **SciQ (no support)** (`1,000`): `48.20%` `acc` (`52.50%` `acc_norm`).
+
+*(Published reference scores from the Pythia, Cerebras-GPT, Mamba, and EleutherAI harness tables. Note: an earlier 2,000-row slice of HellaSwag scored `31.15%`, whereas the unshuffled full `10,042`-row validation split scores **`26.84%`** — only 100%-full-split numbers are reported here.)*
 
 **Causal STP Lesion (`zero_stp=True`, no retraining):**
 - FineWeb-Edu Val PPL: **`36.01 → 337.85` (`9.4×` worse)**
