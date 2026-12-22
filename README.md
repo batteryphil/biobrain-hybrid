@@ -1,0 +1,125 @@
+# BioBrain-Hybrid
+
+**A bio-inspired 3:1 hybrid language model (`O(1)` Short-Term Plasticity + Dual-Timescale Scan + CA3 Attention) with custom fused ROCm/CUDA Triton kernels and a 4× smaller KV cache.**
+
+Developed solo on a single consumer **16 GB AMD Radeon RX 9060 XT (RDNA4)** — every benchmark below is strictly controlled, reproduced from real runs, and backed by raw JSON logs in [`results/`](results/).
+
+- **Released Weights (Apache-2.0):** [`batteryphil/BioBrain-Hybrid-50M-1B`](https://huggingface.co/batteryphil/BioBrain-Hybrid-50M-1B) (`50.37M` params, `1.00B` tokens, **Stage 2 `3.00B` currently training**)
+- **Scaling Blueprint (`50M → 150M → 1.5B → 7B`):** [`docs/SCALING_ROADMAP.md`](docs/SCALING_ROADMAP.md)
+- **Compute Grants & Sponsorship Kit:** [`docs/GRANT_APPLICATIONS.md`](docs/GRANT_APPLICATIONS.md)
+
+---
+
+## Architecture Overview
+
+Every 4-layer macro-block pairs **3 Bio-Recurrent layers** with **1 CA3 Hippocampal Attention layer**:
+
+- **Bio-Recurrent Layer (75% of depth — `O(1)` state, 0 KV cache):**
+  1. **Activity-Silent STP Working Memory** (`S_t = a · S_{t-1} + k_t (g_t √(1−a) v_t)ᵀ`): vesicle-gated associative synaptic matrix held in FP32 VGPRs inside a custom fused Triton kernel.
+  2. **Dual-Timescale Causal Exponential Scan** (`h_fast`, `h_slow`): fast local dynamics + slow contextual trace via a custom fused Triton fwd+bwd scan.
+  3. **Dual-Timescale Fused SwiGLU MLP**: routes `h_slow` to the gate branch and `h_fast` to the value branch (`fused_swiglu` Triton kernel).
+- **CA3 Hippocampal Attention Layer (25% of depth — exact recall):**
+  - Causal RoPE Multi-Head / GQA Attention via FlashAttention SDPA + Dual-Timescale Scan + Fused SwiGLU.
+
+| Model Scale | Total Params | Layers (`Bio : CA3`) | KV Cache / Token (BF16) | vs Full Transformer |
+|---|---:|:---:|---:|---:|
+| **`50m` *(released)*** | `50.37M` | `9 : 3` | **`6.75 KB`** | **`4.0×` smaller** |
+| **`150m`** | `~150M` | `12 : 4` | **`12.0 KB`** | **`4.0×` smaller** |
+| **`350m`** | `~350M` | `18 : 6` | **`12.0 KB`** *(GQA)* | **`8.0×` smaller** |
+| **`7b` *(blueprint)*** | `~7.0B` | `24 : 8` | **`32.8 KB`** *(GQA)* | **`4.0×` smaller vs Llama-3-8B** |
+
+*(Also ships the verified 6-tick Gamma-in-Theta TTFS spiking kernel `fused_gamma_6tick` and 2-tick Dale's-law LIF kernel `fused_point_lif_2tick` used in our controlled ablations.)*
+
+---
+
+## Verified Experimental Evidence
+
+### 1. Custom Fused Triton Kernels (RX 9060 XT / RDNA4 / `gfx1200`)
+Measured at `B=64, T=256, d=384` (fwd + bwd) — all 5 kernels pass exact FP32 fwd & bwd parity (`≤ 2.29e-5` max error):
+
+| Kernel | Eager FP32 (ms) | Fused Triton BF16 (ms) | **Speedup** |
+|---|---:|---:|---:|
+| `fused_dual_exp_scan` | `207.55` | `0.836` | **`248.2×`** |
+| `fused_stp_memory` | `171.60` | `1.663` | **`103.2×`** |
+| `fused_gamma_6tick` | `48.66` | `1.164` | **`41.8×`** |
+| `fused_point_lif_2tick` | `24.23` | `1.470` | **`16.5×`** |
+
+### 2. Controlled 3-Arm `50.38M` Scientific Showdown (`±0.023%` params, exact same `104.86M` tokens)
+All three arms used the exact same `SEED=42` batch stream (`70.3%` FineWeb-Edu + `29.7%` Pure Math, zero code), factorized `SmolLM2-135M` vocab (`49,152`), optimizer, LR schedule, and fused Triton + FlashAttention kernels:
+
+| Model Arm | Params | KV Cache | Silence | Eng PPL ↓ | Math PPL ↓ | **Unseen 8-Domain Math (`n=120`) ↑** |
+|---|---:|---:|---:|---:|---:|---:|
+| **BioBrain v4 *(6-tick Gamma spiking)*** | `50,380,836` | **`6.75 KB/tok`** | `63.68%` | `86.07` | `1.276` | `46/120` (`38.33%`) |
+| **Std Llama-Style Transformer *(12/12 attn)*** | `50,382,912` | `27.00 KB/tok` | `0.0%` | **`67.69`** | **`1.249`** | `84/120` (`70.00%`) |
+| **BioBrain-Hybrid *(9:3 STP+CA3 + SwiGLU)*** | `50,369,304` | **`6.75 KB/tok`** | `0.0%` | `72.87` | **`1.249`** | **`92/120` (`76.67%`)** |
+
+**Key findings:**
+1. The **9:3 `O(1)` STP + DualExpScan + CA3 backbone beat a full 12-layer Transformer on unseen multi-step math (`76.67%` vs `70.00%`, `+8/120`)** and tied it on Math PPL (`1.249`), with a **4× smaller KV cache**.
+2. Replacing dense SwiGLU with coarse 6-level discrete spiking alone cost `-38.3%` on exact arithmetic carries in exchange for `63.7%` true cortical silence.
+
+### 3. `BioBrain-Hybrid-50M-1B` Full-Split Standard Benchmarks (`1.00B` tokens, 9.64h on 1 GPU)
+Corpus: `84.4%` FineWeb-Edu + `15.6%` FineMath-4plus (100% real text, zero synthetic templates). Zero-noise full-split evaluation (`results/hybrid_swiglu_50m_1B_full_eval.json`):
+
+| Model | Params | Tokens | **PIQA** | **ARC-Easy** | **SciQ** *(w/ sup)* | **HellaSwag** | **LAMBADA** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`BioBrain-Hybrid-50M`** | **`50.4M`** | **`1.0B`** | **`58.49%`** | **`44.57%`** | **`66.00%`** *(67.1% norm)* | **`31.15%`** | `16.38%` |
+| `Cerebras-GPT-111M` | `111M` | `2.2B` | `58.1%` | `34.9%` | `55.9%` | `27.2%` | `19.4%` |
+| `Pythia-70M` | `70M` | `300B` | `59.5%` | `37.4%` | `60.1%` | *~27%* | `18.5%` |
+| `Pythia-160M` | `160M` | `300B` | `61.4%` | `43.2%` | — | `30.2%` | `33.0%` |
+| `GPT-2 Small` | `124M` | `~40B` | `62.1–62.9%` | `44.2%` | `73.3%` | `31.3–31.4%` | `31.0–32.6%` |
+
+*(Published reference scores from the Pythia, Cerebras-GPT, Mamba, and EleutherAI harness tables; our `eval_hybrid_50m_full.py` scores full `PIQA` 1,838, `ARC-Easy` 2,376, `SciQ` 1,000, `HellaSwag` 2,000, `LAMBADA` 5,153.)*
+
+**Causal STP Lesion (`zero_stp=True`, no retraining):**
+- FineWeb-Edu Val PPL: **`36.01 → 337.85` (`9.4×` worse)**
+- FineMath-4plus Val PPL: **`13.03 → 148.83` (`11.4×` worse)**
+- WikiText-2 Test PPL: **`63.99 → 648.41` (`10.1×` worse)**
+
+---
+
+## Quickstart
+
+```bash
+git clone https://github.com/batteryphil/biobrain-hybrid.git
+cd biobrain-hybrid
+pip install -e ".[gpu,dev]"
+
+# Generate from the released HuggingFace checkpoint (CPU or GPU)
+python scripts/infer.py --hf-repo batteryphil/BioBrain-Hybrid-50M-1B \
+  --prompt "The discovery of deep-sea hydrothermal vents revealed that"
+
+# Verify exact FP32 fwd+bwd parity & benchmark all 5 Triton kernels on your GPU
+python scripts/bench_kernels.py
+
+# Run pure-CPU unit tests
+HIP_VISIBLE_DEVICES="" CUDA_VISIBLE_DEVICES="" pytest -q
+```
+
+---
+
+## Scaling Bigger & Compute Sponsorship
+
+This project is built completely independently on a single home workstation. With compute grants or sponsorship, we are ready to execute the 4-gate scaling plan in [`docs/SCALING_ROADMAP.md`](docs/SCALING_ROADMAP.md):
+
+1. **`50M @ 3.00B` *(running locally now)*:** Full `FineWeb-Edu + FineMath-4plus + Cosmopedia-v2` continuation.
+2. **`150M @ 10B` (`~$35–$45` cloud):** Upgrade to Chunkwise Tensor-Core **Delta-STP** + matched `150M` Transformer control.
+3. **`1.5B` & `7B` Attention → STP Transplant (`~$500–$2,000`):** MOHAWK-style distillation of 24/32 attention layers in an open Apache-2.0 Transformer into `O(1)` Delta-STP for **4× smaller KV cache** (`128K` context on consumer 16 GB GPUs).
+
+If you represent **AMD Developer Cloud, Google TRC, Hugging Face, Modal, Lambda, or an independent research lab** and would like to sponsor open-weight runs, open an issue or reach out via GitHub (`@batteryphil`). Ready-to-submit grant templates are in [`docs/GRANT_APPLICATIONS.md`](docs/GRANT_APPLICATIONS.md).
+
+---
+
+## Citation
+
+```bibtex
+@misc{batteryphil2026biobrainhybrid,
+  author       = {Phil (batteryphil)},
+  title        = {BioBrain-Hybrid: 3:1 O(1) Short-Term Plasticity and CA3 Attention Language Models with Fused ROCm/CUDA Triton Kernels},
+  year         = {2026},
+  publisher    = {GitHub},
+  url          = {https://github.com/batteryphil/biobrain-hybrid}
+}
+```
+
+## License
+Apache-2.0 — free for research, modification, and commercial use with attribution.

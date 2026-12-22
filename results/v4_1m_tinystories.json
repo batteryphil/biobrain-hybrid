@@ -1,0 +1,260 @@
+{
+  "gpu": "AMD Radeon RX 9060 XT",
+  "torch_version": "2.14.0+rocm7.2",
+  "triton_version": "3.8.0",
+  "triton_parity_max_abs_diff": 5.960464477539063e-08,
+  "config": {
+    "seed": 42,
+    "vocab_size": 2048,
+    "seq_len": 128,
+    "batch_size": 64,
+    "steps": 1500,
+    "tokens_per_model": 12288000,
+    "lr_max": 0.003,
+    "lr_min": 0.0003,
+    "warmup_steps": 100,
+    "weight_decay": 0.05,
+    "train_stories": 45000,
+    "val_stories": 2500
+  },
+  "param_counts": {
+    "v3_base_1m": 1000416,
+    "v4_pure_bio_1m": 1004836,
+    "v4_hybrid_ca3_1m": 1005148
+  },
+  "max_param_diff_pct": 0.47,
+  "probe_names": [
+    " Lily",
+    " Tim",
+    " Mia",
+    " Tom",
+    " Sam",
+    " Max",
+    " Anna",
+    " Ben",
+    " Emma",
+    " Jack",
+    " Lucy",
+    " Amy"
+  ],
+  "total_wall_sec": 648.97,
+  "models": [
+    {
+      "variant": "v3_base_1m",
+      "params": 1000416,
+      "train_sec": 187.97,
+      "train_tokens": 12288000,
+      "tok_per_s": 65373.1,
+      "peak_vram_mib": 1031.9,
+      "final_train_loss": 2.6769,
+      "loss_curve": [
+        {
+          "step": 1,
+          "loss": 7.6496,
+          "tok_s": 3161.2
+        },
+        {
+          "step": 300,
+          "loss": 3.3713,
+          "tok_s": 61529.5
+        },
+        {
+          "step": 600,
+          "loss": 3.0209,
+          "tok_s": 63824.0
+        },
+        {
+          "step": 900,
+          "loss": 2.8438,
+          "tok_s": 64673.7
+        },
+        {
+          "step": 1200,
+          "loss": 2.737,
+          "tok_s": 65108.9
+        },
+        {
+          "step": 1500,
+          "loss": 2.6769,
+          "tok_s": 65373.1
+        }
+      ],
+      "val_loss": 2.7232,
+      "val_ppl": 15.229,
+      "val_silence_pct": 5.26,
+      "val_tokens": 524288,
+      "name_recall": {
+        "n_probes": 48,
+        "n_names": 12,
+        "name_2way_acc_pct": 50.0,
+        "name_nway_acc_pct": 8.33,
+        "name_nway_chance_pct": 8.33,
+        "mean_margin": 0.1513
+      },
+      "samples": [
+        {
+          "prompt": "Once upon a time, there was a little girl named Lily. She",
+          "completion": "Once upon a time, there was a little girl named Lily. She had a big message on the ground. One day, she was playing in the garden. She saw a big, red ball on it. She looked at it and saw a big, red apple on it. She found it on the top of the sun.\n\nLily wanted to play with the page and catch it. She was so happy.\n\n\"Look, Lily, I"
+        },
+        {
+          "prompt": "One day, a small dog named Max found a big blue",
+          "completion": "One day, a small dog named Max found a big blueberry. He asked him to help him.\n\nLily asked him, \"Can I play with you?\" Her mom replied, \"Sure, please!\" said the owl.\n\nThey searched and searched, but the sun was shining in the sky.\n\nSuddenly, the bird was so happy. She was so happy to have the spade she had played with the che"
+        },
+        {
+          "prompt": "Tim wanted to build a tall tower with his blocks, so he",
+          "completion": "Tim wanted to build a tall tower with his blocks, so he wanted to go back to his house.\n\nWhen he got home, he found a little boy walking by. He saw his mom and said, \"That's a silly toy that dolphin. He might be nosy, but he also didn't want to make a friend's car to play with.\n\nTim was so happy and said, \"You're welcome, Timmy."
+        }
+      ]
+    },
+    {
+      "variant": "v4_pure_bio_1m",
+      "params": 1004836,
+      "train_sec": 217.66,
+      "train_tokens": 12288000,
+      "tok_per_s": 56454.4,
+      "peak_vram_mib": 1042.9,
+      "final_train_loss": 2.5209,
+      "loss_curve": [
+        {
+          "step": 1,
+          "loss": 7.6434,
+          "tok_s": 30241.1
+        },
+        {
+          "step": 300,
+          "loss": 3.2528,
+          "tok_s": 56778.3
+        },
+        {
+          "step": 600,
+          "loss": 2.8406,
+          "tok_s": 56898.3
+        },
+        {
+          "step": 900,
+          "loss": 2.6621,
+          "tok_s": 56317.7
+        },
+        {
+          "step": 1200,
+          "loss": 2.5693,
+          "tok_s": 56400.8
+        },
+        {
+          "step": 1500,
+          "loss": 2.5209,
+          "tok_s": 56454.4
+        }
+      ],
+      "val_loss": 2.5714,
+      "val_ppl": 13.084,
+      "val_silence_pct": 38.9,
+      "val_tokens": 524288,
+      "name_recall": {
+        "n_probes": 48,
+        "n_names": 12,
+        "name_2way_acc_pct": 56.25,
+        "name_nway_acc_pct": 10.42,
+        "name_nway_chance_pct": 8.33,
+        "mean_margin": 0.1373
+      },
+      "samples": [
+        {
+          "prompt": "Once upon a time, there was a little girl named Lily. She",
+          "completion": "Once upon a time, there was a little girl named Lily. She had a big cat named Max who loved to play with her toys. One day, she found a big cake with a red ball. The ball was very pretty and had lots of fun.\n\nLily's mom came into the room and saw the red truck. She was very happy. She showed Lily how to use the car to the store. She was so excited to buy the picture. \n"
+        },
+        {
+          "prompt": "One day, a small dog named Max found a big blue",
+          "completion": "One day, a small dog named Max found a big blue dog. The dog was sad and wanted to play with it. He went to the park and saw some other animals.\n\nTim and his friends went to the park. They played hide and seek. They played and had fun. They were having fun. The fish was so happy that they could go home. They played together in the water and made new friends."
+        },
+        {
+          "prompt": "Tim wanted to build a tall tower with his blocks, so he",
+          "completion": "Tim wanted to build a tall tower with his blocks, so he took his car to the car and to give it back.\n\n\"Oh no!\" Tom said. \"I'm not sure to get your hand and you will take it to the trap. I'm here, but you can't be a bad friend.\"\n\nMax felt sorry for the dog and said, \"I will help you. I will help you, little one of you."
+        }
+      ],
+      "stp_lesion": {
+        "val_loss": 3.1803,
+        "val_ppl": 24.054,
+        "val_silence_pct": 40.95,
+        "val_tokens": 524288,
+        "delta_val_ppl": 10.97,
+        "name_recall": {
+          "n_probes": 48,
+          "n_names": 12,
+          "name_2way_acc_pct": 50.0,
+          "name_nway_acc_pct": 10.42,
+          "name_nway_chance_pct": 8.33,
+          "mean_margin": 0.0755
+        },
+        "delta_name_2way_pct": -6.25
+      }
+    },
+    {
+      "variant": "v4_hybrid_ca3_1m",
+      "params": 1005148,
+      "train_sec": 206.48,
+      "train_tokens": 12288000,
+      "tok_per_s": 59510.7,
+      "peak_vram_mib": 1008.9,
+      "final_train_loss": 2.4322,
+      "loss_curve": [
+        {
+          "step": 1,
+          "loss": 7.6512,
+          "tok_s": 30154.4
+        },
+        {
+          "step": 300,
+          "loss": 3.22,
+          "tok_s": 58076.9
+        },
+        {
+          "step": 600,
+          "loss": 2.792,
+          "tok_s": 58941.3
+        },
+        {
+          "step": 900,
+          "loss": 2.591,
+          "tok_s": 59243.2
+        },
+        {
+          "step": 1200,
+          "loss": 2.4857,
+          "tok_s": 59407.6
+        },
+        {
+          "step": 1500,
+          "loss": 2.4322,
+          "tok_s": 59510.7
+        }
+      ],
+      "val_loss": 2.4816,
+      "val_ppl": 11.96,
+      "val_silence_pct": 38.29,
+      "val_tokens": 524288,
+      "name_recall": {
+        "n_probes": 48,
+        "n_names": 12,
+        "name_2way_acc_pct": 56.25,
+        "name_nway_acc_pct": 8.33,
+        "name_nway_chance_pct": 8.33,
+        "mean_margin": 0.0769
+      },
+      "samples": [
+        {
+          "prompt": "Once upon a time, there was a little girl named Lily. She",
+          "completion": "Once upon a time, there was a little girl named Lily. She had a big bed with a long teddy bear in the bed. One day, she saw a big, scary dog. She wanted to help her mommy.\n\nLily asked her mommy if she could help her. Her mommy said yes and they put the ball on the floor. Lily looked so happy to see the cat. She wanted to play with the ball, but it was too high. She"
+        },
+        {
+          "prompt": "One day, a small dog named Max found a big blue",
+          "completion": "One day, a small dog named Max found a big blue dog. Max was very excited and asked, \"Can I have some blue dog, please?\"\n\nMax nodded and said, \"Yes, I can help you. Do you want to see the blue dog?\"\n\nMax nodded and said, \"Yes, Max. I will show you a new dog.\"\n\nMax was very happy and he started to play with his dog. He played"
+        },
+        {
+          "prompt": "Tim wanted to build a tall tower with his blocks, so he",
+          "completion": "Tim wanted to build a tall tower with his blocks, so he tried to reach the tower, but he didn't know how to pull it. \n\nSuddenly, Tim saw a big tree. He wanted to see the tower, but it didn't seem. The blocks had no cars, and it was not strong. Tim and his friends were very happy. They had a lot of fun at the park.\n\nBut then, Tim's mom came over"
+        }
+      ]
+    }
+  ]
+}

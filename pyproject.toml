@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "biobrain-hybrid"
+version = "0.1.0"
+description = "BioBrain-Hybrid: 3:1 O(1) STP + Dual-Timescale Scan + CA3 Attention LM with custom ROCm/CUDA Triton kernels (4x smaller KV cache)"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Phil (batteryphil)" }]
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.2.0",
+    "transformers>=4.44.0",
+    "numpy>=1.24.0",
+    "huggingface_hub>=0.24.0",
+]
+
+[project.optional-dependencies]
+gpu = ["triton>=3.0.0"]
+dev = ["pytest>=7.4.0", "datasets>=2.18.0"]
+
+[project.urls]
+Homepage = "https://github.com/batteryphil/biobrain-hybrid"
+Repository = "https://github.com/batteryphil/biobrain-hybrid"
+Weights = "https://huggingface.co/batteryphil/BioBrain-Hybrid-50M-1B"
+
+[tool.setuptools.packages.find]
+include = ["biobrain_hybrid*"]

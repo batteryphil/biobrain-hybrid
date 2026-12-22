@@ -1,0 +1,388 @@
+{
+  "gpu": "AMD Radeon RX 9060 XT",
+  "torch_version": "2.14.0+rocm7.2",
+  "triton_version": "3.8.0",
+  "kernels": {
+    "parity": {
+      "dual_exp_scan": {
+        "fwd_hf": 4.172325134277344e-07,
+        "fwd_hs": 2.384185791015625e-07,
+        "bwd_dx": 3.5762786865234375e-07,
+        "bwd_daf": 1.1444091796875e-05,
+        "bwd_das": 2.288818359375e-05
+      },
+      "stp_memory": {
+        "fwd_y": 1.7881393432617188e-07,
+        "bwd_dq": 9.5367431640625e-07,
+        "bwd_dk": 8.344650268554688e-07,
+        "bwd_dv": 4.470348358154297e-07,
+        "bwd_da": 1.52587890625e-05
+      },
+      "gamma_6tick": {
+        "fwd_out": 5.960464477539063e-08,
+        "fwd_sil": 0.0,
+        "bwd_du": 1.430511474609375e-06
+      },
+      "point_lif_2tick": {
+        "fwd_out": 0.0,
+        "fwd_sil": 2.9802322387695312e-08,
+        "bwd_du": 9.5367431640625e-07
+      }
+    },
+    "bench_b64_t256_d384": {
+      "dual_exp_scan": {
+        "eager_fp32_ms": 207.545,
+        "triton_bf16_ms": 0.836,
+        "speedup_x": 248.24
+      },
+      "stp_memory": {
+        "eager_fp32_ms": 171.599,
+        "triton_bf16_ms": 1.663,
+        "speedup_x": 103.21
+      },
+      "gamma_6tick": {
+        "eager_fp32_ms": 48.663,
+        "triton_bf16_ms": 1.164,
+        "speedup_x": 41.8
+      },
+      "point_lif_2tick": {
+        "eager_fp32_ms": 24.231,
+        "triton_bf16_ms": 1.47,
+        "speedup_x": 16.48
+      }
+    }
+  },
+  "config": {
+    "seed": 42,
+    "vocab_size": 4096,
+    "d_model": 384,
+    "n_layers": 6,
+    "seq_len": 256,
+    "batch_size": 64,
+    "steps": 1800,
+    "tokens_per_model": 29491200,
+    "lr_max": 0.002,
+    "lr_min": 0.0002,
+    "warmup_steps": 120,
+    "weight_decay": 0.05,
+    "precision": "bf16_autocast_fp32_masters_fp32_triton_regs",
+    "train_stories": 150000,
+    "val_stories": 5000
+  },
+  "param_counts": {
+    "v3_base_10m": 10050384,
+    "v4_pure_bio_10m": 10059750,
+    "v4_hybrid_ca3_10m": 10064214
+  },
+  "max_param_diff_pct": 0.138,
+  "probe_names": [
+    " Lily",
+    " Tim",
+    " Mia",
+    " Tom",
+    " Sam",
+    " Max",
+    " Anna",
+    " Ben",
+    " Emma",
+    " Jack",
+    " Lucy",
+    " Leo"
+  ],
+  "probe_pets": [
+    " dog",
+    " cat",
+    " bird",
+    " fish",
+    " frog",
+    " duck",
+    " bear",
+    " fox",
+    " pig",
+    " cow"
+  ],
+  "total_wall_sec": 877.83,
+  "models": [
+    {
+      "variant": "v3_base_10m",
+      "params": 10050384,
+      "train_sec": 187.35,
+      "train_tokens": 29491200,
+      "tok_per_s": 157410.0,
+      "peak_vram_mib": 2932.9,
+      "final_train_loss": 2.2693,
+      "loss_curve": [
+        {
+          "step": 1,
+          "loss": 8.3741,
+          "tok_s": 4284.9
+        },
+        {
+          "step": 300,
+          "loss": 2.9552,
+          "tok_s": 142691.5
+        },
+        {
+          "step": 600,
+          "loss": 2.6607,
+          "tok_s": 151179.5
+        },
+        {
+          "step": 900,
+          "loss": 2.4963,
+          "tok_s": 154239.6
+        },
+        {
+          "step": 1200,
+          "loss": 2.3794,
+          "tok_s": 155820.0
+        },
+        {
+          "step": 1500,
+          "loss": 2.3046,
+          "tok_s": 156776.4
+        },
+        {
+          "step": 1800,
+          "loss": 2.2693,
+          "tok_s": 157410.1
+        }
+      ],
+      "val_loss": 2.3295,
+      "val_ppl": 10.273,
+      "val_silence_pct": 10.99,
+      "val_tokens": 1015808,
+      "name_recall": {
+        "n_probes": 48,
+        "n_names": 12,
+        "name_2way_acc_pct": 68.75,
+        "name_nway_acc_pct": 41.67,
+        "name_nway_chance_pct": 8.33,
+        "mean_margin": 0.7663
+      },
+      "long_gap_fact_recall": {
+        "n_probes": 40,
+        "n_pets": 10,
+        "mean_gap_tokens": 103.0,
+        "fact_2way_acc_pct": 50.0,
+        "fact_nway_acc_pct": 10.0,
+        "fact_nway_chance_pct": 10.0,
+        "mean_margin": 0.0336
+      },
+      "samples": [
+        {
+          "prompt": "Once upon a time, there was a little girl named Lily. She",
+          "completion": "Once upon a time, there was a little girl named Lily. She loved to play with her toys, especially her toys. One day, Lily's mommy gave her a big bag of candy and gave it to her. Lily was so happy and said, \"Thank you, Lily! I love my toy.\"\n\nAs they drove home, Lily saw a man who looked sad. She asked, \"What are you doing?\" Her mom replied, \"I'm lost and I don't have any money to buy them.\"\n\nLily felt sad for the candy and decided to help. She took a small toy and said, \"I'm sorry, I will fix"
+        },
+        {
+          "prompt": "One day, a small dog named Max found a big blue",
+          "completion": "One day, a small dog named Max found a big blue bone. Max was so happy and wagged his tail. They both wanted to play with it.\n\nMax and Max had so much fun together. Max was happy to have a friend. From that day on, Max and Max became good friends and played together every day."
+        },
+        {
+          "prompt": "Tim wanted to build a tall tower with his blocks, so he",
+          "completion": "Tim wanted to build a tall tower with his blocks, so he could build the tower fall down. He could build the tower and the tower crashed down and built a tower. It was a tower that he was towerier than the tower!\n\n\"Wow, Tim! That tower tower is tall and strong!\" Lily said, stacking tower up tall blocks and build tower tower tower tower tall tower tower tower tower tower blocks tower tall tower tower tower tower tower tower tower tower tower blocks tower tower tower tower tower tower tower tower tower tower tower tower tower tower tower tower tower tower tower tower tower tower tower tower tower tower tower tower tower tower tower tower tower tower tower"
+        },
+        {
+          "prompt": "Mia and her brother Ben went to the sunny park with a red kite. When",
+          "completion": "Mia and her brother Ben went to the sunny park with a red kite. When they got there, they saw a big tree with many branches. They wanted to climb it, but it was too high.\n\n\"Let's go and find some sticks and stones!\" Tom said.\n\nThey walked towards the fence, but they could not find the other side. They saw a big rock in the fence. They did not see it. They wanted to see what was inside.\n\nThey saw a big rock near the fence. It was big and shiny and round. It had a hole with a hole in it. They saw it and wanted to touch it.\n"
+        }
+      ]
+    },
+    {
+      "variant": "v4_pure_bio_10m",
+      "params": 10059750,
+      "train_sec": 332.71,
+      "train_tokens": 29491200,
+      "tok_per_s": 88639.9,
+      "peak_vram_mib": 4598.4,
+      "final_train_loss": 2.0543,
+      "loss_curve": [
+        {
+          "step": 1,
+          "loss": 8.385,
+          "tok_s": 82850.8
+        },
+        {
+          "step": 300,
+          "loss": 2.8342,
+          "tok_s": 88681.8
+        },
+        {
+          "step": 600,
+          "loss": 2.4838,
+          "tok_s": 88675.3
+        },
+        {
+          "step": 900,
+          "loss": 2.2906,
+          "tok_s": 88666.0
+        },
+        {
+          "step": 1200,
+          "loss": 2.1655,
+          "tok_s": 88659.8
+        },
+        {
+          "step": 1500,
+          "loss": 2.0883,
+          "tok_s": 88651.0
+        },
+        {
+          "step": 1800,
+          "loss": 2.0543,
+          "tok_s": 88639.9
+        }
+      ],
+      "val_loss": 2.1269,
+      "val_ppl": 8.389,
+      "val_silence_pct": 30.72,
+      "val_tokens": 1015808,
+      "name_recall": {
+        "n_probes": 48,
+        "n_names": 12,
+        "name_2way_acc_pct": 52.08,
+        "name_nway_acc_pct": 22.92,
+        "name_nway_chance_pct": 8.33,
+        "mean_margin": 0.1704
+      },
+      "long_gap_fact_recall": {
+        "n_probes": 40,
+        "n_pets": 10,
+        "mean_gap_tokens": 103.0,
+        "fact_2way_acc_pct": 47.5,
+        "fact_nway_acc_pct": 10.0,
+        "fact_nway_chance_pct": 10.0,
+        "mean_margin": 0.0316
+      },
+      "samples": [
+        {
+          "prompt": "Once upon a time, there was a little girl named Lily. She",
+          "completion": "Once upon a time, there was a little girl named Lily. She loved to play outside in the sun. One day, she saw a big, red balloon in the sky. She wanted to catch it, but it flew away.\n\nLily's mom said, \"Let's go and get a new kite together.\" So, they ran to the balloon and threw it to the ground. They chased it around the park and had so much fun. When it was time to go home, Lily said, \"Let's go home and have some cookies.\" And they went inside and got a cookie from the store. Lily said, \"That sounds fun, Mom!"
+        },
+        {
+          "prompt": "One day, a small dog named Max found a big blue",
+          "completion": "One day, a small dog named Max found a big blue apple on the ground. Max wanted to eat the apple, but the apple was too high for him. Max tried to get it, but he could not. Max was sad. He wanted to help the bird.\n\nMax saw a big tree near the tree. He wanted to climb the tree. But Max was too big to climb the tree. Max was scared. He did not want to climb the tree. He did not want to climb the tree. He wanted to play.\n\nMax saw a small, yellow bird. It was big and black. Max wanted to climb the tree"
+        },
+        {
+          "prompt": "Tim wanted to build a tall tower with his blocks, so he",
+          "completion": "Tim wanted to build a tall tower with his blocks, so he used his blocks to build the tower together. When he was finished, he showed it to his mom. \"Look, Mom! I made a tower!\" he said. His mom smiled and said, \"That's very good, Timmy. Let's try it together!\""
+        },
+        {
+          "prompt": "Mia and her brother Ben went to the sunny park with a red kite. When",
+          "completion": "Mia and her brother Ben went to the sunny park with a red kite. When they got to the park, they saw a big slide. Mia wanted to go on the slide, but her mom said they had to go first.\n\nMia and Leo had to leave the slide, but they were tired. They said, \"No, we can't go home. It's too far and too far.\" Mia said, \"I will go first and see if you can go.\" Mia was sad and wanted to go back.\n\nMia said, \"Okay, mom. I will go first.\" She ran to the swings and tried to get her. But she was too"
+        }
+      ],
+      "stp_lesion": {
+        "val_loss": 3.171,
+        "val_ppl": 23.831,
+        "val_silence_pct": 33.57,
+        "val_tokens": 1015808,
+        "delta_val_ppl": 15.442,
+        "name_recall": {
+          "n_probes": 48,
+          "n_names": 12,
+          "name_2way_acc_pct": 52.08,
+          "name_nway_acc_pct": 10.42,
+          "name_nway_chance_pct": 8.33,
+          "mean_margin": 0.2407
+        },
+        "delta_name_2way_pct": 0.0,
+        "long_gap_fact_recall": {
+          "n_probes": 40,
+          "n_pets": 10,
+          "mean_gap_tokens": 103.0,
+          "fact_2way_acc_pct": 50.0,
+          "fact_nway_acc_pct": 10.0,
+          "fact_nway_chance_pct": 10.0,
+          "mean_margin": 0.0065
+        },
+        "delta_fact_2way_pct": 2.5
+      }
+    },
+    {
+      "variant": "v4_hybrid_ca3_10m",
+      "params": 10064214,
+      "train_sec": 325.01,
+      "train_tokens": 29491200,
+      "tok_per_s": 90739.2,
+      "peak_vram_mib": 4508.2,
+      "final_train_loss": 1.9574,
+      "loss_curve": [
+        {
+          "step": 1,
+          "loss": 8.4036,
+          "tok_s": 39362.6
+        },
+        {
+          "step": 300,
+          "loss": 2.7748,
+          "tok_s": 90396.7
+        },
+        {
+          "step": 600,
+          "loss": 2.3821,
+          "tok_s": 90448.0
+        },
+        {
+          "step": 900,
+          "loss": 2.1922,
+          "tok_s": 90572.2
+        },
+        {
+          "step": 1200,
+          "loss": 2.0686,
+          "tok_s": 90634.7
+        },
+        {
+          "step": 1500,
+          "loss": 1.9918,
+          "tok_s": 90693.5
+        },
+        {
+          "step": 1800,
+          "loss": 1.9574,
+          "tok_s": 90739.2
+        }
+      ],
+      "val_loss": 2.0267,
+      "val_ppl": 7.589,
+      "val_silence_pct": 33.51,
+      "val_tokens": 1015808,
+      "name_recall": {
+        "n_probes": 48,
+        "n_names": 12,
+        "name_2way_acc_pct": 58.33,
+        "name_nway_acc_pct": 27.08,
+        "name_nway_chance_pct": 8.33,
+        "mean_margin": 0.6357
+      },
+      "long_gap_fact_recall": {
+        "n_probes": 40,
+        "n_pets": 10,
+        "mean_gap_tokens": 103.0,
+        "fact_2way_acc_pct": 45.0,
+        "fact_nway_acc_pct": 10.0,
+        "fact_nway_chance_pct": 10.0,
+        "mean_margin": -0.0847
+      },
+      "samples": [
+        {
+          "prompt": "Once upon a time, there was a little girl named Lily. She",
+          "completion": "Once upon a time, there was a little girl named Lily. She loved to play with her toys, especially her dollhouse. One day, Lily's mom said, \"Lily, it's time to go to the store to buy some new toys. Can you help me?\" \n\nLily replied, \"Yes, I can help you. Let's go to the store and get some new toys.\" \n\nAt the store, Lily saw a toy that she really wanted. She asked her mom to buy it for her. Her mom said, \"Let's go home and buy the toy for you. You can play with it later.\" \n\nLily was"
+        },
+        {
+          "prompt": "One day, a small dog named Max found a big blue",
+          "completion": "One day, a small dog named Max found a big blue ball. Max wanted to catch the ball, but he was too big for the ball. Max was sad and did not know how to get the ball.\n\nMax saw a little girl named Sue. Sue saw Max and wanted to help. She asked Max if he could help the little dog. Max barked and wagged his tail. Sue said, \"Let's give the ball to the cat.\" Max was so happy and they played with the ball together. They had so much fun and played together."
+        },
+        {
+          "prompt": "Tim wanted to build a tall tower with his blocks, so he",
+          "completion": "Tim wanted to build a tall tower with his blocks, so he asked his mom for help. \"Can you help me build the tower?\"\n\nHis mom smiled and said, \"Of course, Tim. Let's build a tower together.\"\n\nTim and his mom worked together to build the tower. They worked hard and made the tower fall, and it was the best tower ever!\n\nWhen they were done, Tim's mom said, \"You did a great job! Now, let's build a tower together!\"\n\nTim and his mom looked at the tower and saw that it was the most beautiful tower they had ever seen. He said"
+        },
+        {
+          "prompt": "Mia and her brother Ben went to the sunny park with a red kite. When",
+          "completion": "Mia and her brother Ben went to the sunny park with a red kite. When they got to the airport, Lily and Ben wanted to see the big sky in the sky. They asked their mom if they could go to the park. Their mom said yes, but they had to wait until they left the park. Lily and Ben were sad, but they knew they had to wait until night.\n\nAt the park, Lily and Ben saw a big, scary dog. The dog was barking and running towards them. Lily and Ben felt scared. They wanted to go home, but they could not. They remembered their mom had told them to stay safe and quiet.\n"
+        }
+      ]
+    }
+  ]
+}

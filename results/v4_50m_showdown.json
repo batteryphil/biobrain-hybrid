@@ -1,0 +1,445 @@
+{
+  "arms": {
+    "v4_hybrid_ca3_50m": {
+      "params": {
+        "total": 50380836,
+        "vocab_factorized": 12877824,
+        "cortical_body": 37503012
+      },
+      "attn_layers": 3,
+      "kv_cache_kb_per_tok": 6.75,
+      "train_min": 68.74,
+      "tok_per_s": 25422.1,
+      "peak_vram_mib": 8800.1,
+      "english_val": {
+        "loss": 4.4552,
+        "ppl": 86.07,
+        "silence_pct": 63.68,
+        "tokens": 524288
+      },
+      "math_val": {
+        "loss": 0.2435,
+        "ppl": 1.276,
+        "silence_pct": 55.95,
+        "tokens": 237568
+      },
+      "stp_lesion": {
+        "english_val": {
+          "loss": 5.3957,
+          "ppl": 220.465,
+          "silence_pct": 65.36,
+          "tokens": 524288
+        },
+        "english_delta_ppl": 134.395,
+        "math_val": {
+          "loss": 1.887,
+          "ppl": 6.599,
+          "silence_pct": 57.53,
+          "tokens": 237568
+        },
+        "math_delta_ppl": 5.323
+      },
+      "gsm8k_test": {
+        "n_ppl_problems": 500,
+        "ppl_tokens": 95277,
+        "loss": 1.8086,
+        "ppl": 6.102,
+        "n_gen": 50,
+        "correct": 0,
+        "acc_pct": 0.0
+      },
+      "gsm8k_samples": [
+        {
+          "question": "Janet\u2019s ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muffins for her friends every day with four. She sells the remainder at the farmers' market daily for $2 per fresh duck egg. How much in dollars does she make every day at the farmers' market?",
+          "gold": "18",
+          "pred": "248",
+          "correct": false,
+          "completion": "She eats 16 eggs per day and she eats 16 eggs per day so she eats 16*16=<<16*16=208>>208 eggs per day\nShe eats 12 eggs per day and she eats 208 eggs per day so she eats 12*208=<<12*208=3760>>3760 eggs per day\nShe eats 16 eggs per day and she eats 16 eggs per day so she eats 16*16=<<16*16=248>>248 eggs per day\n#### 248"
+        },
+        {
+          "question": "A robe takes 2 bolts of blue fiber and half that much white fiber.  How many bolts in total does it take?",
+          "gold": "3",
+          "pred": "30",
+          "correct": false,
+          "completion": "The total number of bolts in the two halves is 2 * 2 = <<2*2=4>>4 bolts.\nThe total number of bolts in the two halves is 2 * 4 = <<2*4=8>>8 bolts.\nThe total number of bolts in the two halves is 4 + 8 + 8 + 8 + 10 = <<4+8+8+8+10=30>>30 bolts.\n#### 30"
+        }
+      ],
+      "procedural_math_120": {
+        "total": 120,
+        "correct": 46,
+        "acc_pct": 38.33,
+        "by_domain": {
+          "add_sub": {
+            "correct": 7,
+            "total": 15,
+            "acc_pct": 46.7
+          },
+          "algebra": {
+            "correct": 7,
+            "total": 15,
+            "acc_pct": 46.7
+          },
+          "avg_ratio_seq": {
+            "correct": 2,
+            "total": 15,
+            "acc_pct": 13.3
+          },
+          "div": {
+            "correct": 4,
+            "total": 15,
+            "acc_pct": 26.7
+          },
+          "mul": {
+            "correct": 9,
+            "total": 15,
+            "acc_pct": 60.0
+          },
+          "order_ops": {
+            "correct": 4,
+            "total": 15,
+            "acc_pct": 26.7
+          },
+          "percent": {
+            "correct": 6,
+            "total": 15,
+            "acc_pct": 40.0
+          },
+          "word_problem": {
+            "correct": 7,
+            "total": 15,
+            "acc_pct": 46.7
+          }
+        }
+      },
+      "proc_samples": [
+        {
+          "domain": "add_sub",
+          "question": "What is 4493 - 2938?",
+          "gold": "1555",
+          "pred": "1555",
+          "correct": true,
+          "completion": "Subtract the tens part first, then the ones digit:\n4493 - 2930 = 1563\n1563 - 8 = 1555\nCheck: 1555 + 2938 = 4493\n#### 1555"
+        },
+        {
+          "domain": "mul",
+          "question": "Calculate 69 * 61.",
+          "gold": "4209",
+          "pred": "4609",
+          "correct": false,
+          "completion": "Split 61 into 60 + 1:\n69 * 60 = 4540\n69 * 1 = 69\nSum: 4540 + 69 = 4609\n#### 4609"
+        },
+        {
+          "domain": "word_problem",
+          "question": "Grace has 130 books. After setting aside 10 books, Grace divides the rest equally among 6 friends. How many books does each friend get?",
+          "gold": "20",
+          "pred": "20",
+          "correct": true,
+          "completion": "Remaining books: 130 - 10 = 120\nPer friend: 120 / 6 = 20\n#### 20"
+        }
+      ],
+      "english_samples": [
+        {
+          "prompt": "Photosynthesis is the process by which green plants convert sunlight into",
+          "completion": "Photosynthesis is the process by which green plants convert sunlight into a chemical solution. The plan for the plant is applied to the cell cells.\nIn the study, the protein molecules were used to measure the protein in the cell. The key to the protein was able to distinguish between the proteins in the DNA molecule. When it was discovered, the enzymes were used to measure the proteins in the cell.\nIn the study, the protein was used to measure the protein in the cell. The protein was used to measure the protein, and the proteins were used to measure the protein by using the protein. The protein was then used to measure the protein in the cell"
+        },
+        {
+          "prompt": "During the Industrial Revolution, the invention of the steam engine changed",
+          "completion": "During the Industrial Revolution, the invention of the steam engine changed to the original air to the center of the Industrial Revolution. In this period, the company moved to the center of the Industrial Revolution and built a special wooden farm for the new automobile, and a private farm for the domestic economy. The architect, however, began to do a store with the old builders, which was the first business of the factory. The first product of the factory was the second business of the factory, which was the second business of the factory, and the second business was the first business of the factory. The first business, the second business, was the first business of the factory"
+        },
+        {
+          "prompt": "A good way to understand how memory works in the human brain is to think about",
+          "completion": "A good way to understand how memory works in the human brain is to think about how many people are able to tell a specific language.\nThe next step is to provide the best way to connect memory to your brain. You can do this by using the first steps.\nThe first step in learning is to improve the understanding of what is the memory, which can help you better understand what is the memory you are using.\nThe next step is to design a language that is designed to help you learn what they are learning.\nThe next step is to design a language that is designed to be important in the learning process of memory. It is important to have a basic understanding"
+        }
+      ]
+    },
+    "hybrid_swiglu_50m": {
+      "params": {
+        "total": 50369304,
+        "vocab_factorized": 12877824,
+        "cortical_body": 37491480
+      },
+      "attn_layers": 3,
+      "kv_cache_kb_per_tok": 6.75,
+      "train_min": 60.71,
+      "tok_per_s": 28788.2,
+      "peak_vram_mib": 8026.8,
+      "english_val": {
+        "loss": 4.2887,
+        "ppl": 72.87,
+        "silence_pct": 0.0,
+        "tokens": 524288
+      },
+      "math_val": {
+        "loss": 0.2223,
+        "ppl": 1.249,
+        "silence_pct": 0.0,
+        "tokens": 237568
+      },
+      "stp_lesion": {
+        "english_val": {
+          "loss": 5.3011,
+          "ppl": 200.557,
+          "silence_pct": 0.0,
+          "tokens": 524288
+        },
+        "english_delta_ppl": 127.687,
+        "math_val": {
+          "loss": 1.0717,
+          "ppl": 2.92,
+          "silence_pct": 0.0,
+          "tokens": 237568
+        },
+        "math_delta_ppl": 1.671
+      },
+      "gsm8k_test": {
+        "n_ppl_problems": 500,
+        "ppl_tokens": 95277,
+        "loss": 1.6887,
+        "ppl": 5.412,
+        "n_gen": 50,
+        "correct": 0,
+        "acc_pct": 0.0
+      },
+      "gsm8k_samples": [
+        {
+          "question": "Janet\u2019s ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muffins for her friends every day with four. She sells the remainder at the farmers' market daily for $2 per fresh duck egg. How much in dollars does she make every day at the farmers' market?",
+          "gold": "18",
+          "pred": "33",
+          "correct": false,
+          "completion": "First, figure out how many eggs she sells each day by multiplying the number of eggs she sells by the number of days she sells each day: 16 * 2 = <<16*2=32>>32 days\nThen figure out how many eggs she sells each day by multiplying the number of days she sells each day by the number of days she sells each day: 32 days/day * 2 = <<32*2=64>>64 days\nThen figure out how many eggs she sells each day by multiplying the number of days she sells each day by the number of days she sells each day: 64 days / 2 days/day = <<64/2=33>>33 days/day\nThen figure out how many eggs she sells each day by multiplying the number of days she sells each day by the"
+        },
+        {
+          "question": "A robe takes 2 bolts of blue fiber and half that much white fiber.  How many bolts in total does it take?",
+          "gold": "3",
+          "pred": "50",
+          "correct": false,
+          "completion": "First find the number of bolts in the bowl: 2 bolts * 2 bolts = <<2*2=4>>4 bolts\nThen find the number of bolts in the bowl: 4 bolts * 2 bolts = <<4*2=8>>8 bolts\nThen find the number of bolts in the bowl: 8 bolts * 2 bolts = <<8*2=16>>16 bolts\nThen find the number of bolts in the bowl: 16 bolts * 2 bolts = <<16*2=32>>32 bolts\nThen add the number of bolts to find the total number of bolts: 16 bolts + 16 bolts + 32 bolts = <<16+16+32=50>>50 bolts\n#### 50"
+        }
+      ],
+      "procedural_math_120": {
+        "total": 120,
+        "correct": 92,
+        "acc_pct": 76.67,
+        "by_domain": {
+          "add_sub": {
+            "correct": 9,
+            "total": 15,
+            "acc_pct": 60.0
+          },
+          "algebra": {
+            "correct": 14,
+            "total": 15,
+            "acc_pct": 93.3
+          },
+          "avg_ratio_seq": {
+            "correct": 10,
+            "total": 15,
+            "acc_pct": 66.7
+          },
+          "div": {
+            "correct": 9,
+            "total": 15,
+            "acc_pct": 60.0
+          },
+          "mul": {
+            "correct": 14,
+            "total": 15,
+            "acc_pct": 93.3
+          },
+          "order_ops": {
+            "correct": 11,
+            "total": 15,
+            "acc_pct": 73.3
+          },
+          "percent": {
+            "correct": 13,
+            "total": 15,
+            "acc_pct": 86.7
+          },
+          "word_problem": {
+            "correct": 12,
+            "total": 15,
+            "acc_pct": 80.0
+          }
+        }
+      },
+      "proc_samples": [
+        {
+          "domain": "add_sub",
+          "question": "What is 4493 - 2938?",
+          "gold": "1555",
+          "pred": "1455",
+          "correct": false,
+          "completion": "Subtract the tens part first, then the ones digit:\n4493 - 2930 = 1463\n1463 - 8 = 1455\nCheck: 1455 + 2938 = 4493\n#### 1455"
+        },
+        {
+          "domain": "mul",
+          "question": "Calculate 69 * 61.",
+          "gold": "4209",
+          "pred": "4229",
+          "correct": false,
+          "completion": "Split 61 into 60 + 1:\n69 * 60 = 4160\n69 * 1 = 69\nSum: 4160 + 69 = 4229\n#### 4229"
+        },
+        {
+          "domain": "word_problem",
+          "question": "Grace has 130 books. After setting aside 10 books, Grace divides the rest equally among 6 friends. How many books does each friend get?",
+          "gold": "20",
+          "pred": "20",
+          "correct": true,
+          "completion": "Remaining books: 130 - 10 = 120\nPer friend: 120 / 6 = 20\n#### 20"
+        }
+      ],
+      "english_samples": [
+        {
+          "prompt": "Photosynthesis is the process by which green plants convert sunlight into",
+          "completion": "Photosynthesis is the process by which green plants convert sunlight into sunlight.\nHow do you work?\nYou will be aware of the ways to make a healthy outdoor living in your house. In fact, there are many ways to make a healthy outdoor living in your house.\nWe can make a healthy outdoor living, such as the wood. It\u2019s important to see if you\u2019re a good indoor outdoor living."
+        },
+        {
+          "prompt": "During the Industrial Revolution, the invention of the steam engine changed",
+          "completion": "During the Industrial Revolution, the invention of the steam engine changed its impact on the life of the steam engine.\nDuring the Revolution, the steam engine was used as a catalyst for the manufacture of steam engine, the production of steam engine, the production of steam engine, and the production of steam engine. The production of steam engine was also the production of steam engine and the production of steam engine.\nDuring the Civil War, the production of steam engine was the leading source of the production of steam engine. The production of steam engine was the most effective method for the production of steam engine and the production of steam engine.\nThe production of steam engine was"
+        },
+        {
+          "prompt": "A good way to understand how memory works in the human brain is to think about",
+          "completion": "A good way to understand how memory works in the human brain is to think about a mental system. But it's possible to create a better understanding of the causes of Alzheimer's disease.\nAs long as we know, there are a few things to do with Alzheimer's disease. What can we do to help Alzheimer's disease?\nWhat's a big job for the Alzheimer's disease?\nThe brain is called the brain's brain and the brain's brain.\nThe brain's brain is a small part of the brain that includes brain and brain. It's the brain that affects the brain's brain.\nIf you have a child's brain, the brain's brain is"
+        }
+      ]
+    },
+    "std_transformer_50m": {
+      "params": {
+        "total": 50382912,
+        "vocab_factorized": 12877824,
+        "cortical_body": 37505088
+      },
+      "attn_layers": 12,
+      "kv_cache_kb_per_tok": 27.0,
+      "train_min": 45.22,
+      "tok_per_s": 38646.2,
+      "peak_vram_mib": 6223.0,
+      "english_val": {
+        "loss": 4.2149,
+        "ppl": 67.685,
+        "silence_pct": 0.0,
+        "tokens": 524288
+      },
+      "math_val": {
+        "loss": 0.222,
+        "ppl": 1.249,
+        "silence_pct": 0.0,
+        "tokens": 237568
+      },
+      "stp_lesion": null,
+      "gsm8k_test": {
+        "n_ppl_problems": 500,
+        "ppl_tokens": 95277,
+        "loss": 1.6352,
+        "ppl": 5.13,
+        "n_gen": 50,
+        "correct": 0,
+        "acc_pct": 0.0
+      },
+      "gsm8k_samples": [
+        {
+          "question": "Janet\u2019s ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muffins for her friends every day with four. She sells the remainder at the farmers' market daily for $2 per fresh duck egg. How much in dollars does she make every day at the farmers' market?",
+          "gold": "18",
+          "pred": "19",
+          "correct": false,
+          "completion": "First find the total number of eggs Janet has: 16 eggs/day + 3 eggs/day = <<16+3=19>>19 eggs\nThen find the total number of eggs she has: 19 eggs/day + 19 eggs/day = <<19+19=38>>38 eggs\nThen find the total number of eggs she has: 38 eggs/day + 19 eggs/day = <<38+19=57>>57 eggs\nThen find the total number of eggs she has: 57 eggs/day + 19 eggs/day = <<57+19=76>>76 eggs\nThen find the total number of eggs she has: 76 eggs/day + 19 eggs/day = <<76+19"
+        },
+        {
+          "question": "A robe takes 2 bolts of blue fiber and half that much white fiber.  How many bolts in total does it take?",
+          "gold": "3",
+          "pred": "2",
+          "correct": false,
+          "completion": "The coat of red fiber is 2 * 2 = <<2*2=4>>4 bolts\nThe coat of red fiber is 4 * 2 = <<4*2=8>>8 bolts\nThe coat of red fiber is 2 * 8 = <<2*8=16>>16 bolts\nThe coat of red fiber is 2 * 2 = <<2*2=4>>4 bolts\nThe coat of red fiber is 4 * 2 = <<4*2=8>>8 bolts\nThe coat of red fiber is 8 * 2 = <<8*2=16>>16 bolts\nThe coat of red fiber is 16 * 2 = <<16*2=32>>32 bolts\nThe coat of red fiber is 16 * 2 = <<16*2"
+        }
+      ],
+      "procedural_math_120": {
+        "total": 120,
+        "correct": 84,
+        "acc_pct": 70.0,
+        "by_domain": {
+          "add_sub": {
+            "correct": 14,
+            "total": 15,
+            "acc_pct": 93.3
+          },
+          "algebra": {
+            "correct": 12,
+            "total": 15,
+            "acc_pct": 80.0
+          },
+          "avg_ratio_seq": {
+            "correct": 4,
+            "total": 15,
+            "acc_pct": 26.7
+          },
+          "div": {
+            "correct": 9,
+            "total": 15,
+            "acc_pct": 60.0
+          },
+          "mul": {
+            "correct": 11,
+            "total": 15,
+            "acc_pct": 73.3
+          },
+          "order_ops": {
+            "correct": 14,
+            "total": 15,
+            "acc_pct": 93.3
+          },
+          "percent": {
+            "correct": 10,
+            "total": 15,
+            "acc_pct": 66.7
+          },
+          "word_problem": {
+            "correct": 10,
+            "total": 15,
+            "acc_pct": 66.7
+          }
+        }
+      },
+      "proc_samples": [
+        {
+          "domain": "add_sub",
+          "question": "What is 4493 - 2938?",
+          "gold": "1555",
+          "pred": "1555",
+          "correct": true,
+          "completion": "Subtract the tens part first, then the ones digit:\n4493 - 2930 = 1563\n1563 - 8 = 1555\nCheck: 1555 + 2938 = 4493\n#### 1555"
+        },
+        {
+          "domain": "mul",
+          "question": "Calculate 69 * 61.",
+          "gold": "4209",
+          "pred": "4509",
+          "correct": false,
+          "completion": "Split 61 into 60 + 1:\n69 * 60 = 4440\n69 * 1 = 69\nSum: 4440 + 69 = 4509\n#### 4509"
+        },
+        {
+          "domain": "word_problem",
+          "question": "Grace has 130 books. After setting aside 10 books, Grace divides the rest equally among 6 friends. How many books does each friend get?",
+          "gold": "20",
+          "pred": "20",
+          "correct": true,
+          "completion": "Remaining books: 130 - 10 = 120\nPer friend: 120 / 6 = 20\n#### 20"
+        }
+      ],
+      "english_samples": [
+        {
+          "prompt": "Photosynthesis is the process by which green plants convert sunlight into",
+          "completion": "Photosynthesis is the process by which green plants convert sunlight into sunlight. This is a very important method in the human body. This is the chemical of the water that leads to the growth of light and the environment.\nThe process of temperature and temperature is so high that the water needs to be able to heat a time-consuming cycle. This is because the temperature is only about 300\u00b0C, which is 100\u00b0C.\nThe energy in the water is very high so that the water temperature is 200\u00b0C, which can be very high. This is not a good idea to get it right.\n"
+        },
+        {
+          "prompt": "During the Industrial Revolution, the invention of the steam engine changed",
+          "completion": "During the Industrial Revolution, the invention of the steam engine changed the nation's fortunes in the last century.\nThe British Army had an expanded army of 150,000 people, with 40,000 soldiers. In 1962, the Army opened the Army's new fort, which was a 30-acre French wooden house, and a 30-acre house. The main purpose of this building was to give the British troops a tour of the army, and to make sure the new forces were expanded to a maximum of 1,000 men.\nThe British Army had a"
+        },
+        {
+          "prompt": "A good way to understand how memory works in the human brain is to think about",
+          "completion": "A good way to understand how memory works in the human brain is to think about the space in the brain, why the brain works in the brain, and what is the brain.\nThe two primary brain states that the brain is like a computer, and how it can be used in a particular language. The next issue is, of course, a language that was created through the human brain.\nThe term brain states that the brain is the brain. That is, the brain is the brain that connects it to the brain. It is the brain that connects it to the brain that is the brain. It is the brain which connects it to the brain, the brain which is"
+        }
+      ]
+    }
+  }
+}

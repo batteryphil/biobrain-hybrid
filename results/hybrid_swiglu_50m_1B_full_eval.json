@@ -1,0 +1,99 @@
+{
+  "label": "hybrid_swiglu_50m_1B",
+  "params": {
+    "total": 50369304,
+    "vocab_factorized": 12877824,
+    "cortical_body": 37491480
+  },
+  "kv_cache_kb_per_tok_bf16": 6.75,
+  "wall_sec": 61.5,
+  "perplexity": {
+    "fineweb_edu_val": {
+      "loss": 3.5838,
+      "ppl": 36.01,
+      "silence_pct": 0.0,
+      "tokens": 524288
+    },
+    "finemath_4plus_val": {
+      "loss": 2.5674,
+      "ppl": 13.032,
+      "silence_pct": 0.0,
+      "tokens": 262144
+    },
+    "wikitext2_test": {
+      "loss": 4.1587,
+      "ppl": 63.988,
+      "tokens": 304640
+    }
+  },
+  "benchmarks": [
+    {
+      "benchmark": "piqa_val_full",
+      "total": 1838,
+      "correct_acc": 1075,
+      "acc_pct": 58.49,
+      "correct_acc_norm": 1071,
+      "acc_norm_pct": 58.27,
+      "chance_pct": 50.0,
+      "sec": 4.3
+    },
+    {
+      "benchmark": "arc_easy_test_full",
+      "total": 2376,
+      "correct_acc": 1059,
+      "acc_pct": 44.57,
+      "correct_acc_norm": 958,
+      "acc_norm_pct": 40.32,
+      "chance_pct": 25.0,
+      "sec": 9.4
+    },
+    {
+      "benchmark": "arc_challenge_test_full",
+      "total": 1172,
+      "correct_acc": 213,
+      "acc_pct": 18.17,
+      "correct_acc_norm": 275,
+      "acc_norm_pct": 23.46,
+      "chance_pct": 25.0,
+      "sec": 4.7
+    },
+    {
+      "benchmark": "sciq_test_with_support",
+      "total": 1000,
+      "correct_acc": 660,
+      "acc_pct": 66.0,
+      "correct_acc_norm": 671,
+      "acc_norm_pct": 67.1,
+      "chance_pct": 25.0,
+      "sec": 9.4
+    },
+    {
+      "benchmark": "sciq_test_no_support",
+      "total": 1000,
+      "correct_acc": 484,
+      "acc_pct": 48.4,
+      "correct_acc_norm": 523,
+      "acc_norm_pct": 52.3,
+      "chance_pct": 25.0,
+      "sec": 3.9
+    },
+    {
+      "benchmark": "hellaswag_val",
+      "total": 2000,
+      "correct_acc": 621,
+      "acc_pct": 31.05,
+      "correct_acc_norm": 623,
+      "acc_norm_pct": 31.15,
+      "chance_pct": 25.0,
+      "sec": 8.2
+    }
+  ],
+  "lambada_openai_full": {
+    "benchmark": "lambada_openai",
+    "exact_match": 844,
+    "total": 5153,
+    "acc_pct": 16.38,
+    "last_word_ppl": 222.833,
+    "sec": 6.0
+  }
+}
