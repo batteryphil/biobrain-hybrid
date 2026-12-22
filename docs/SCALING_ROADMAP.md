@@ -2,11 +2,12 @@
 
 This roadmap defines a disciplined **4-gate scaling ladder** so compute is only committed after each architectural upgrade clears an objective benchmark gate.
 
-## Current Baseline (Gate 0 — Verified)
-- **`BioBrain-Hybrid-50M-1B`**: `50,369,304` params, `6.75 KB/tok` BF16 KV cache (`4×` smaller than Transformer), `28.8K tok/s` on 1× AMD RX 9060 XT (`8.03 GB` VRAM).
-- Beat matched `50.38M` Llama-style Transformer on unseen 8-domain math (`76.67%` vs `70.00%`).
-- `ARC-Easy` **`44.57%`**, `SciQ w/ support` **`66.00%` (`67.1%` norm)**, `PIQA` **`58.49%`**, `HellaSwag` **`31.15%`**, `LAMBADA` **`16.38%`**.
-- **In progress:** Stage 2 continuation (`1.00B → 3.00B` fresh tokens: FineWeb-Edu + FineMath-4plus + Cosmopedia-v2).
+## Current Baseline (Gate 0 — Verified & Released)
+- **`BioBrain-Hybrid-50M-3B`**: `50,369,304` params, `6.75 KB/tok` BF16 KV cache (`4×` smaller than Transformer), `28.8K tok/s` on 1× AMD RX 9060 XT (`8.22 GB` peak VRAM, `28.95 hrs` total across `3.00B` tokens: `FineWeb-Edu + FineMath-4plus + Cosmopedia-v2`).
+- Beat matched `50.38M` Llama-style Transformer on unseen 8-domain math (`76.67%` vs `70.00%`, `104.9M` tokens).
+- **100%-Full-Split Benchmarks (`3.00B`, zero subsampling):** `ARC-Easy` **`45.92%`**, `SciQ w/ support` **`68.20%` (`67.7%` norm)**, `PIQA` **`59.79%`**, `LAMBADA` **`21.73%`** (`1,120/5,153`), `HellaSwag` **`27.35%`** (ALL `10,042`), `FineWeb-Edu PPL` **`31.96`**, `FineMath PPL` **`11.58`**, `WikiText-2 PPL` **`56.04`**.
+- **Causal STP Lesion (`3.00B`):** **`17.5×–19.3×`** PPL collapse (`9.4×–11.4×` at `1.0B` → `17.5×–19.3×` at `3.0B`) with all 3 CA3 attention layers left intact.
+- **Pure-CPU `O(1)` Streaming Decode (`50M`):** `547.0 tok/s` lossless `Q8_G32` (`54.5 MiB`, `+0.16` PPL) / `628.2 tok/s` `P4_G32` (`125–153 tok/s` single-core).
 
 ---
 
