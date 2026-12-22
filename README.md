@@ -68,7 +68,7 @@ Corpus: `84.4%` FineWeb-Edu + `15.6%` FineMath-4plus (100% real text, zero synth
 | `Pythia-160M` | `160M` | `300B` | `61.4%` | `43.2%` | — | `30.2%` | `33.0%` |
 | `GPT-2 Small` | `124M` | `~40B` | `62.1–62.9%` | `44.2%` | `73.3%` | `31.3–31.4%` | `31.0–32.6%` |
 
-*(Published reference scores from the Pythia, Cerebras-GPT, Mamba, and EleutherAI harness tables; our `eval_hybrid_50m_full.py` scores full `PIQA` 1,838, `ARC-Easy` 2,376, `SciQ` 1,000, `HellaSwag` 2,000, `LAMBADA` 5,153.)*
+*(Published reference scores from the Pythia, Cerebras-GPT, Mamba, and EleutherAI harness tables. Next refresh will publish 100%-full-split 10-task scores — including all `10,042` HellaSwag, `1,267` WinoGrande, `500` OpenBookQA, and `3,270` BoolQ items — for both `1.0B` and `3.0B` once Stage 2 completes.)*
 
 **Causal STP Lesion (`zero_stp=True`, no retraining):**
 - FineWeb-Edu Val PPL: **`36.01 → 337.85` (`9.4×` worse)**
@@ -87,6 +87,10 @@ pip install -e ".[gpu,dev]"
 # Generate from the released HuggingFace checkpoint (CPU or GPU)
 python scripts/infer.py --hf-repo batteryphil/BioBrain-Hybrid-50M-1B \
   --prompt "The discovery of deep-sea hydrothermal vents revealed that"
+
+# Reproduce the 100%-full-split 10-benchmark suite (zero subsampling)
+python scripts/eval_benchmarks.py --hf-repo batteryphil/BioBrain-Hybrid-50M-1B \
+  --out results/eval_1B_10bench.json
 
 # Verify exact FP32 fwd+bwd parity & benchmark all 5 Triton kernels on your GPU
 python scripts/bench_kernels.py
