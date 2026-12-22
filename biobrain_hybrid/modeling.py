@@ -108,6 +108,16 @@ class DualExpScan(nn.Module):
         alpha_s = 0.85 + 0.142 * torch.sigmoid(self.logit_slow.float())
         return fused_dual_exp_scan(x, alpha_f, alpha_s)
 
+    def step(
+        self, x_1: torch.Tensor, hf: torch.Tensor, hs: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        alpha_f = 0.35 + 0.50 * torch.sigmoid(self.logit_fast.float())
+        alpha_s = 0.85 + 0.142 * torch.sigmoid(self.logit_slow.float())
+        xt = x_1[:, 0, :].float()
+        hf_new = alpha_f * hf + (1.0 - alpha_f) * xt
+        hs_new = alpha_s * hs + (1.0 - alpha_s) * xt
+        return hf_new.unsqueeze(1).to(x_1.dtype), hs_new.unsqueeze(1).to(x_1.dtype), hf_new, hs_new
+
 
 class STPMemory(nn.Module):
     """Activity-silent O(1) Short-Term Plasticity associative working memory."""
@@ -141,6 +151,25 @@ class STPMemory(nn.Module):
         v_eff = v * g.to(h.dtype) * v_scale
         y = fused_stp_memory(q.transpose(1, 2), k.transpose(1, 2), v_eff.transpose(1, 2), a)
         return self.w_out(y.transpose(1, 2).contiguous().view(B, T, H * K))
+
+    def step(
+        self, x_1: torch.Tensor, S: torch.Tensor, zero_stp: bool = False
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if zero_stp:
+            return torch.zeros_like(x_1), S
+        B, _, _ = x_1.shape
+        H, K = self.n_heads, self.d_k
+        h = self.norm(x_1)
+        q = F.normalize(self.w_q(h).view(B, H, K).float(), dim=-1, eps=1e-5)
+        k = F.normalize(self.w_k(h).view(B, H, K).float(), dim=-1, eps=1e-5)
+        v = self.w_v(h).view(B, H, K).float()
+        g = torch.sigmoid(self.w_depl(h)[:, 0, :]).float().unsqueeze(-1)
+        a = 0.72 + 0.265 * torch.sigmoid(self.decay_logit.float())
+        v_scale = torch.sqrt((1.0 - a).clamp(min=1e-4)).view(1, H, 1)
+        v_eff = v * g * v_scale
+        S_new = a.view(1, H, 1, 1) * S + k.unsqueeze(-1) * v_eff.unsqueeze(-2)
+        y = (q.unsqueeze(-1) * S_new).sum(dim=-2)
+        return self.w_out(y.to(h.dtype).reshape(B, 1, H * K)), S_new
 
 
 def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -195,6 +224,43 @@ class CA3HippocampalAttention(nn.Module):
         y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         return self.out(y.transpose(1, 2).contiguous().view(B, T, D))
 
+    def step(
+        self, x_1: torch.Tensor, k_buf: torch.Tensor, v_buf: torch.Tensor, pos: int
+    ) -> torch.Tensor:
+        B, _, D = x_1.shape
+        h = self.norm(x_1)
+        if self.kv_heads == self.n_heads:
+            q, k, v = self.qkv(h).chunk(3, dim=-1)
+        else:
+            kv_dim = self.kv_heads * self.head_dim
+            q, k, v = self.qkv(h).split([D, kv_dim, kv_dim], dim=-1)
+        q = q.view(B, 1, self.n_heads, self.head_dim).transpose(1, 2)
+        k = k.view(B, 1, self.kv_heads, self.head_dim).transpose(1, 2)
+        v = v.view(B, 1, self.kv_heads, self.head_dim).transpose(1, 2)
+
+        max_seq = k_buf.size(2)
+        if pos >= max_seq:
+            k_buf[:, :, :-1, :] = k_buf[:, :, 1:, :].clone()
+            v_buf[:, :, :-1, :] = v_buf[:, :, 1:, :].clone()
+            idx = max_seq - 1
+        else:
+            idx = pos
+        cos = self.cos_cached[:, :, idx : idx + 1, :].to(q.dtype)
+        sin = self.sin_cached[:, :, idx : idx + 1, :].to(q.dtype)
+        q = _apply_rope(q, cos, sin)
+        k = _apply_rope(k, cos, sin)
+        k_buf[:, :, idx : idx + 1, :] = k
+        v_buf[:, :, idx : idx + 1, :] = v
+
+        ks = k_buf[:, :, : idx + 1, :]
+        vs = v_buf[:, :, : idx + 1, :]
+        if self.kv_heads != self.n_heads:
+            rep = self.n_heads // self.kv_heads
+            ks = ks.repeat_interleave(rep, dim=1)
+            vs = vs.repeat_interleave(rep, dim=1)
+        y = F.scaled_dot_product_attention(q, ks, vs, is_causal=False)
+        return self.out(y.transpose(1, 2).contiguous().view(B, 1, D))
+
 
 class DualTimescaleSwiGLU(nn.Module):
     """Fused SwiGLU fed by dual-timescale fast (up) and slow (gate) scan streams."""
@@ -213,6 +279,18 @@ class DualTimescaleSwiGLU(nn.Module):
         return self.w_down(fused_swiglu(g, u))
 
 
+@dataclass
+class BioHybridCache:
+    """Exact O(1) STP/Scan state + tiny CA3 KV cache for single-token streaming decode."""
+
+    stp_S: Dict[int, torch.Tensor]
+    scan_hf: List[torch.Tensor]
+    scan_hs: List[torch.Tensor]
+    ca3_k: Dict[int, torch.Tensor]
+    ca3_v: Dict[int, torch.Tensor]
+    pos: int = 0
+
+
 class BioRecurrentBlock(nn.Module):
     def __init__(self, cfg: BioHybridConfig):
         super().__init__()
@@ -225,6 +303,19 @@ class BioRecurrentBlock(nn.Module):
         x = x + self.stp(x, zero_stp=zero_stp)
         hf, hs = self.scan(self.norm_s(x))
         return x + self.mlp(hf, hs)
+
+    def step(
+        self,
+        x_1: torch.Tensor,
+        stp_S: torch.Tensor,
+        scan_hf: torch.Tensor,
+        scan_hs: torch.Tensor,
+        zero_stp: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        stp_out, stp_new = self.stp.step(x_1, stp_S, zero_stp=zero_stp)
+        x_1 = x_1 + stp_out
+        hf, hs, hf_new, hs_new = self.scan.step(self.norm_s(x_1), scan_hf, scan_hs)
+        return x_1 + self.mlp(hf, hs), stp_new, hf_new, hs_new
 
 
 class CA3HybridBlock(nn.Module):
@@ -241,6 +332,19 @@ class CA3HybridBlock(nn.Module):
         x = x + self.attn(x)
         hf, hs = self.scan(self.norm_s(x))
         return x + self.mlp(hf, hs)
+
+    def step(
+        self,
+        x_1: torch.Tensor,
+        k_buf: torch.Tensor,
+        v_buf: torch.Tensor,
+        scan_hf: torch.Tensor,
+        scan_hs: torch.Tensor,
+        pos: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        x_1 = x_1 + self.attn.step(x_1, k_buf, v_buf, pos)
+        hf, hs, hf_new, hs_new = self.scan.step(self.norm_s(x_1), scan_hf, scan_hs)
+        return x_1 + self.mlp(hf, hs), hf_new, hs_new
 
 
 class BioHybridForCausalLM(nn.Module):
@@ -335,6 +439,58 @@ class BioHybridForCausalLM(nn.Module):
         n_bio = self.config.n_layers - len(self.ca3_set)
         return n_bio * self.config.stp_heads * self.config.stp_dk * self.config.stp_dk * 4
 
+    def init_cache(
+        self,
+        batch_size: int = 1,
+        device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> BioHybridCache:
+        cfg = self.config
+        if device is None:
+            device = self.emb.weight.device
+        if dtype is None:
+            dtype = self.emb.weight.dtype
+        kv_h = cfg.kv_heads_ca3 if cfg.kv_heads_ca3 is not None else cfg.n_heads_ca3
+        head_dim = cfg.d_model // cfg.n_heads_ca3
+        stp_S = {
+            i: torch.zeros(batch_size, cfg.stp_heads, cfg.stp_dk, cfg.stp_dk, device=device, dtype=torch.float32)
+            for i in range(cfg.n_layers)
+            if i not in self.ca3_set
+        }
+        scan_hf = [torch.zeros(batch_size, cfg.d_model, device=device, dtype=torch.float32) for _ in range(cfg.n_layers)]
+        scan_hs = [torch.zeros(batch_size, cfg.d_model, device=device, dtype=torch.float32) for _ in range(cfg.n_layers)]
+        ca3_k = {
+            i: torch.zeros(batch_size, kv_h, cfg.max_seq_len, head_dim, device=device, dtype=dtype)
+            for i in self.ca3_set
+        }
+        ca3_v = {
+            i: torch.zeros(batch_size, kv_h, cfg.max_seq_len, head_dim, device=device, dtype=dtype)
+            for i in self.ca3_set
+        }
+        return BioHybridCache(stp_S=stp_S, scan_hf=scan_hf, scan_hs=scan_hs, ca3_k=ca3_k, ca3_v=ca3_v, pos=0)
+
+    def forward_step(
+        self, tok_ids_1: torch.Tensor, cache: BioHybridCache, zero_stp: bool = False
+    ) -> torch.Tensor:
+        """Single-token exact O(1) STP/Scan + cached CA3 decode. tok_ids_1: [B, 1]."""
+        x = self.emb(tok_ids_1)
+        if self.factorized:
+            x = self.emb_up(x)
+        pos = cache.pos
+        for i, blk in enumerate(self.blocks):
+            if i in self.ca3_set:
+                x, hf_n, hs_n = blk.step(x, cache.ca3_k[i], cache.ca3_v[i], cache.scan_hf[i], cache.scan_hs[i], pos)
+            else:
+                x, s_n, hf_n, hs_n = blk.step(x, cache.stp_S[i], cache.scan_hf[i], cache.scan_hs[i], zero_stp=zero_stp)
+                cache.stp_S[i] = s_n
+            cache.scan_hf[i] = hf_n
+            cache.scan_hs[i] = hs_n
+        cache.pos = pos + 1
+        h = self.norm_f(x)
+        if self.factorized:
+            h = self.head_dn(h)
+        return self._proj_head(h)
+
     @torch.no_grad()
     def generate(
         self,
@@ -344,12 +500,22 @@ class BioHybridForCausalLM(nn.Module):
         top_p: float = 0.9,
         repetition_penalty: float = 1.0,
         eos_token_id: Optional[int] = 0,
+        use_cache: bool = True,
+        zero_stp: bool = False,
     ) -> torch.Tensor:
         self.eval()
         ids = input_ids.clone()
-        for _ in range(max_new_tokens):
-            ctx = ids[:, -self.config.max_seq_len :]
-            logits = self._proj_head(self.forward_hidden(ctx)[:, -1, :]).float()
+        cache = self.init_cache(ids.size(0), device=ids.device, dtype=self.emb.weight.dtype) if use_cache else None
+        if cache is not None:
+            logits = None
+            for t in range(ids.size(1)):
+                logits = self.forward_step(ids[:, t : t + 1], cache, zero_stp=zero_stp)[:, -1, :].float()
+        for step_i in range(max_new_tokens):
+            if cache is None:
+                ctx = ids[:, -self.config.max_seq_len :]
+                logits = self._proj_head(self.forward_hidden(ctx, zero_stp=zero_stp)[:, -1, :]).float()
+            elif step_i > 0:
+                logits = self.forward_step(ids[:, -1:], cache, zero_stp=zero_stp)[:, -1, :].float()
             if repetition_penalty != 1.0:
                 for b in range(ids.size(0)):
                     seen = ids[b].unique()

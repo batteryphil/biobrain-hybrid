@@ -8,10 +8,11 @@ from .kernels import (
     fused_swiglu,
     verify_and_bench_kernels,
 )
-from .modeling import BioHybridConfig, BioHybridForCausalLM
+from .modeling import BioHybridCache, BioHybridConfig, BioHybridForCausalLM
 
 __version__ = "0.1.0"
 __all__ = [
+    "BioHybridCache",
     "BioHybridConfig",
     "BioHybridForCausalLM",
     "fused_dual_exp_scan",

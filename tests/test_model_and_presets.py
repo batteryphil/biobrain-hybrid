@@ -79,3 +79,35 @@ def test_strict_checkpoint_load_if_present():
     x = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
     out = m.generate(x, max_new_tokens=8, temperature=0.0)
     assert out.size(1) >= 5
+
+
+def test_o1_cache_exact_parity():
+    cfg = BioHybridConfig(
+        vocab_size=128,
+        emb_dim=32,
+        d_model=64,
+        n_layers=4,
+        ca3_layers=(3,),
+        n_heads_ca3=4,
+        kv_heads_ca3=2,
+        stp_heads=4,
+        stp_dk=16,
+        ffn_bio=96,
+        ffn_ca3=96,
+        max_seq_len=32,
+        ce_chunk_toks=16,
+    )
+    torch.manual_seed(7)
+    m = BioHybridForCausalLM(cfg).eval()
+    ids = torch.randint(0, 128, (2, 16))
+    with torch.no_grad():
+        logits_full = m(ids)
+        cache = m.init_cache(2, device=ids.device, dtype=torch.float32)
+        step_logits = [m.forward_step(ids[:, t : t + 1], cache) for t in range(16)]
+        logits_cached = torch.cat(step_logits, dim=1)
+        assert torch.allclose(logits_full, logits_cached, atol=1e-4), (
+            f"max diff = {(logits_full - logits_cached).abs().max().item()}"
+        )
+        g_ref = m.generate(ids[:1, :6], max_new_tokens=10, temperature=0.0, eos_token_id=None, use_cache=False)
+        g_cac = m.generate(ids[:1, :6], max_new_tokens=10, temperature=0.0, eos_token_id=None, use_cache=True)
+        assert torch.equal(g_ref, g_cac)
