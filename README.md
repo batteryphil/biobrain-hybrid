@@ -8,7 +8,9 @@
 
 Developed solo on a single consumer **16 GB AMD Radeon RX 9060 XT (RDNA4)** — every benchmark below is strictly controlled, reproduced from real runs, and backed by raw JSON logs in [`results/`](results/).
 
-- **Released Weights (Apache-2.0):** [`batteryphil/BioBrain-Hybrid-50M-1B`](https://huggingface.co/batteryphil/BioBrain-Hybrid-50M-1B) (`50.37M` params, `1.00B` tokens, **Stage 2 `3.00B` currently training**)
+- **Released Weights (Apache-2.0):**
+  - [`batteryphil/BioBrain-Hybrid-50M-3B`](https://huggingface.co/batteryphil/BioBrain-Hybrid-50M-3B) *(latest flagship — `50.37M` params, `3.00B` real tokens)*
+  - [`batteryphil/BioBrain-Hybrid-50M-1B`](https://huggingface.co/batteryphil/BioBrain-Hybrid-50M-1B) *(`1.00B` Stage 1 checkpoint)*
 - **Scaling Blueprint (`50M → 150M → 1.5B → 7B`):** [`docs/SCALING_ROADMAP.md`](docs/SCALING_ROADMAP.md)
 - **Compute Grants & Sponsorship Kit:** [`docs/GRANT_APPLICATIONS.md`](docs/GRANT_APPLICATIONS.md)
 
@@ -61,25 +63,39 @@ All three arms used the exact same `SEED=42` batch stream (`70.3%` FineWeb-Edu +
 1. The **9:3 `O(1)` STP + DualExpScan + CA3 backbone beat a full 12-layer Transformer on unseen multi-step math (`76.67%` vs `70.00%`, `+8/120`)** and tied it on Math PPL (`1.249`), with a **4× smaller KV cache**.
 2. Replacing dense SwiGLU with coarse 6-level discrete spiking alone cost `-38.3%` on exact arithmetic carries in exchange for `63.7%` true cortical silence.
 
-### 3. `BioBrain-Hybrid-50M-1B` 100%-Full-Split Standard Benchmarks (`1.00B` tokens, 9.64h on 1 GPU)
-Corpus: `84.4%` FineWeb-Edu + `15.6%` FineMath-4plus (100% real text, zero synthetic templates). Zero-subsampling full-split evaluation (`results/hybrid_swiglu_50m_1B_full_eval.json`, every item in every split):
+### 3. `BioBrain-Hybrid-50M` 100%-Full-Split Benchmarks (`1.00B → 3.00B` Scaling, Zero Subsampling)
+Stage 1 (`1.00B`, 9.64h): `84.4%` FineWeb-Edu + `15.6%` FineMath-4plus. Stage 2 (`+2.00B` fresh tokens, 19.31h): `75%` FineWeb-Edu + `15.6%` FineMath-4plus + `9.4%` Cosmopedia-v2. Every item in every official split evaluated (`results/hybrid_swiglu_50m_1B_full_eval.json`, `results/hybrid_swiglu_50m_3B_full_eval.json`):
 
 | Model | Params | Tokens | **PIQA** (`1,838`) | **ARC-Easy** (`2,376`) | **SciQ** *(w/ sup, `1,000`)* | **HellaSwag** (`10,042`) | **LAMBADA** (`5,153`) | **WinoGrande** (`1,267`) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`BioBrain-Hybrid-50M`** | **`50.4M`** | **`1.0B`** | **`58.22%`** | **`44.49%`** | **`65.90%`** *(67.1% norm)* | `26.84%` *(norm)* | `16.34%` | `51.54%` |
+| `BioBrain-Hybrid-50M` *(1.0B)* | `50.4M` | `1.0B` | `58.22%` | `44.49%` | `65.90%` *(67.1% n)* | `26.84%` *(norm)* | `16.34%` | `51.54%` |
+| **`BioBrain-Hybrid-50M` *(3.0B)*** | **`50.4M`** | **`3.0B`** | **`59.79%`** | **`45.92%`** | **`68.20%`** *(67.7% n)* | **`27.35%`** | **`21.73%`** | `50.83%` |
 | `Cerebras-GPT-111M` | `111M` | `2.2B` | `58.1%` | `34.9%` | `55.9%` | `27.2%` | `19.4%` | — |
 | `Pythia-70M` | `70M` | `300B` | `59.5%` | `37.4%` | `60.1%` | *~27%* | `18.5%` | `51.1%` |
 | `Pythia-160M` | `160M` | `300B` | `61.4%` | `43.2%` | — | `30.2%` | `33.0%` | `51.9%` |
 | `GPT-2 Small` | `124M` | `~40B` | `62.1–62.9%` | `44.2%` | `73.3%` | `31.3–31.4%` | `31.0–32.6%` | `51.6%` |
 
-Additional full-split scores (near-chance benchmarks expected at `50M @ 1B`): **ARC-Challenge** (`1,172`): `23.38%` `acc_norm` (`18.17%` `acc`), **OpenBookQA** (`500`): `24.20%` `acc_norm` (`13.40%` `acc`), **BoolQ** (`3,270`): `48.01%`, **SciQ (no support)** (`1,000`): `48.20%` `acc` (`52.50%` `acc_norm`).
+Additional `1.0B → 3.0B` full-split metrics:
+- **FineWeb-Edu Val PPL** (`524K`): `36.01 →` **`31.96`** (`-4.05`)
+- **FineMath-4plus Val PPL** (`262K`): `13.03 →` **`11.58`** (`-1.45`)
+- **WikiText-2 Test PPL** (`305K`, non-overlapping `1024`): `63.99 →` **`56.04`** (`-7.95`)
+- **ARC-Challenge** (`1,172`): `23.38% → 23.55%` `acc_norm` (`18.17% → 18.34%` `acc`)
+- **OpenBookQA** (`500`): `24.20% → 24.80%` `acc_norm` (`13.40% → 15.00%` `acc`)
+- **BoolQ** (`3,270`): `48.01% → 49.11%` *(near 50% chance — expected at 50M)*
+- **SciQ (no support)** (`1,000`): `48.20% → 48.40%` `acc` (`52.50% → 51.70%` `acc_norm`)
 
-*(Published reference scores from the Pythia, Cerebras-GPT, Mamba, and EleutherAI harness tables. Note: an earlier 2,000-row slice of HellaSwag scored `31.15%`, whereas the unshuffled full `10,042`-row validation split scores **`26.84%`** — only 100%-full-split numbers are reported here.)*
+**Causal STP Lesion (`zero_stp=True`, keeping all 3 CA3 Attention layers intact, no retraining):**
+- Dependence **nearly doubled** from `1.0B → 3.0B`, proving the `O(1)` synaptic memory is genuinely load-bearing:
+  - FineWeb-Edu Val PPL: **`31.96 → 559.94` (`17.5×` worse; was `9.4×` at `1.0B`)**
+  - FineMath-4plus Val PPL: **`11.58 → 223.11` (`19.3×` worse; was `11.4×` at `1.0B`)**
+  - WikiText-2 Test PPL: **`56.04 → 989.46` (`17.7×` worse; was `10.1×` at `1.0B`)**
 
-**Causal STP Lesion (`zero_stp=True`, no retraining):**
-- FineWeb-Edu Val PPL: **`36.01 → 337.85` (`9.4×` worse)**
-- FineMath-4plus Val PPL: **`13.03 → 148.83` (`11.4×` worse)**
-- WikiText-2 Test PPL: **`63.99 → 648.41` (`10.1×` worse)**
+### 4. Exact `O(1)` Streaming CPU Inference (`BioBrain-Hybrid-50M`, Xeon Gold 6136, Zero GPU)
+With our portable `O(1)` `BioHybridCache` (`77.0 tok/s` PyTorch, `3.42×` vs uncached `22.5 tok/s`) and single-persistent-OpenMP pure-C++ AVX-512 engine (`10` pinned cores, `1.05e-5` FP32 logit parity, `48/48` identical greedy tokens):
+- **`FP32` (lossless, `192 MiB`, PPL `80.77`):** `58.8` (1c) / `204.6` (4c) / **`248.9–296.2 tok/s`** (10c)
+- **`Q8_G32` (lossless, `54.5 MiB`, PPL `80.93`):** **`125.0`** (1c) / **`365.5`** (4c) / **`547.0 tok/s`** (10c, `516.7` at `ctx=512`!)
+- **`P4_body + Q8_emb` (`36.4 MiB`, PPL `91.98`):** `119.5` (1c) / **`435.6`** (4c) / **`606.5 tok/s`** (10c, `568.7` at `ctx=512`!)
+- **`P4_G32` all (`30.4 MiB`):** **`152.9`** (1c) / **`452.0`** (4c) / **`628.2 tok/s`** (10c, `587.9` at `ctx=512`!)
 
 ---
 
@@ -90,13 +106,13 @@ git clone https://github.com/batteryphil/biobrain-hybrid.git
 cd biobrain-hybrid
 pip install -e ".[gpu,dev]"
 
-# Generate from the released HuggingFace checkpoint (CPU or GPU)
-python scripts/infer.py --hf-repo batteryphil/BioBrain-Hybrid-50M-1B \
+# Generate from the released 3.0B HuggingFace checkpoint (O(1) cached, CPU or GPU)
+python scripts/infer.py --hf-repo batteryphil/BioBrain-Hybrid-50M-3B \
   --prompt "The discovery of deep-sea hydrothermal vents revealed that"
 
 # Reproduce the 100%-full-split 10-benchmark suite (zero subsampling)
-python scripts/eval_benchmarks.py --hf-repo batteryphil/BioBrain-Hybrid-50M-1B \
-  --out results/eval_1B_10bench.json
+python scripts/eval_benchmarks.py --hf-repo batteryphil/BioBrain-Hybrid-50M-3B \
+  --out results/eval_3B_10bench.json
 
 # Verify exact FP32 fwd+bwd parity & benchmark all 5 Triton kernels on your GPU
 python scripts/bench_kernels.py
@@ -111,7 +127,7 @@ HIP_VISIBLE_DEVICES="" CUDA_VISIBLE_DEVICES="" pytest -q
 
 This project is built completely independently on a single home workstation. With compute grants or sponsorship, we are ready to execute the 4-gate scaling plan in [`docs/SCALING_ROADMAP.md`](docs/SCALING_ROADMAP.md):
 
-1. **`50M @ 3.00B` *(running locally now)*:** Full `FineWeb-Edu + FineMath-4plus + Cosmopedia-v2` continuation.
+1. **`50M @ 3.00B` *(completed & released!)*:** Full `FineWeb-Edu + FineMath-4plus + Cosmopedia-v2` continuation (`17.5×–19.3×` causal STP dependence).
 2. **`150M @ 10B` (`~$35–$45` cloud):** Upgrade to Chunkwise Tensor-Core **Delta-STP** + matched `150M` Transformer control.
 3. **`1.5B` & `7B` Attention → STP Transplant (`~$500–$2,000`):** MOHAWK-style distillation of 24/32 attention layers in an open Apache-2.0 Transformer into `O(1)` Delta-STP for **4× smaller KV cache** (`128K` context on consumer 16 GB GPUs).
 
