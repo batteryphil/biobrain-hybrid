@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.jpg" alt="BioBrain-Hybrid" width="100%"/>
+</p>
+
 # BioBrain-Hybrid
 
 **A bio-inspired 3:1 hybrid language model (`O(1)` Short-Term Plasticity + Dual-Timescale Scan + CA3 Attention) with custom fused ROCm/CUDA Triton kernels and a 4× smaller KV cache.**
