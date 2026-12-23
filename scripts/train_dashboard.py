@@ -650,7 +650,7 @@ function drawLines(svgId, series, xKey) {
 
 async function load() {
   try {
-    const r = await fetch("/api/status", {cache: "no-store"});
+    const r = await fetch("/api/status", {cache: "no-store", headers: {"X-Pinggy-No-Screen": "1", "Bypass-Tunnel-Reminder": "true"}});
     const d = await r.json();
     const alive = d.proc && d.proc.alive;
     document.getElementById("dot").className = "dot" + (alive ? "" : " off");
