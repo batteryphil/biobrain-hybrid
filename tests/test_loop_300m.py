@@ -9,6 +9,17 @@ import torch.nn.functional as F
 from biobrain_hybrid import BioHybridConfig, BioHybridForCausalLM, FastKANRecurrenceBridge
 
 
+def test_loop_150m_preset_params_and_kv():
+    cfg = BioHybridConfig.from_preset("loop_150m")
+    assert cfg.loop_start == 4
+    assert cfg.loop_end == 12
+    assert cfg.loop_passes == 2
+    m = BioHybridForCausalLM(cfg)
+    p = m.count_params()
+    assert 147_000_000 <= p["total"] <= 151_000_000, f"unexpected total params: {p['total']}"
+    assert m.kv_cache_bytes_per_tok_bf16() == 6 * 1024  # 6.00 KB/tok for 2-pass loop
+
+
 def test_loop_300m_preset_params_and_kv():
     cfg = BioHybridConfig.from_preset("loop_300m")
     assert cfg.loop_start == 4

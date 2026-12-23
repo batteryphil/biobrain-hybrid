@@ -32,6 +32,17 @@ def _sample_batch(
     return t[:, :-1], t[:, 1:]
 
 
+def default_pass_weights(loop_passes: int) -> Tuple[float, ...]:
+    if loop_passes == 2:
+        return (0.15, 0.85)
+    if loop_passes == 3:
+        return (0.05, 0.15, 0.80)
+    if loop_passes <= 1:
+        return (1.0,)
+    aux_each = 0.20 / float(loop_passes - 1)
+    return tuple([aux_each] * (loop_passes - 1) + [0.80])
+
+
 @torch.no_grad()
 def eval_val_passes(
     model: BioHybridForCausalLM,
@@ -43,20 +54,23 @@ def eval_val_passes(
 ) -> Dict[str, float]:
     model.eval()
     rng = np.random.default_rng(12345)
-    sums = {"p1": 0.0, "p2": 0.0, "p3": 0.0}
+    pw = default_pass_weights(model.config.loop_passes)
+    keys = [f"p{i + 1}" for i in range(model.config.loop_passes)]
+    sums = {k: 0.0 for k in keys}
     for _ in range(n_batches):
         x, y = _sample_batch(val_arr, rng, batch_size, seq_len, device)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             _, info = model.chunked_multipass_loss(
-                x, y, pass_weights=(0.15, 0.25, 0.60), aux_subsample=1.0, checkpoint_mode="none"
+                x, y, pass_weights=pw, aux_subsample=1.0, checkpoint_mode="none"
             )
-        for k in sums:
+        for k in keys:
             sums[k] += info[k]
     model.train()
-    out = {f"val_{k}_loss": sums[k] / n_batches for k in sums}
-    out["val_p3_ppl"] = float(math.exp(min(20.0, out["val_p3_loss"])))
-    out["val_p1_ppl"] = float(math.exp(min(20.0, out["val_p1_loss"])))
-    out["val_p2_ppl"] = float(math.exp(min(20.0, out["val_p2_loss"])))
+    out: Dict[str, float] = {}
+    for k in keys:
+        loss_k = sums[k] / n_batches
+        out[f"val_{k}_loss"] = loss_k
+        out[f"val_{k}_ppl"] = float(math.exp(min(20.0, loss_k)))
     return out
 
 
@@ -105,6 +119,7 @@ def run_config(
     name: str,
     train_arr: np.memmap,
     device: torch.device,
+    preset: str = "loop_300m",
     batch_size: int = 4,
     seq_len: int = 1024,
     grad_accum: int = 1,
@@ -117,9 +132,10 @@ def run_config(
     ce_chunk_toks: int = 2048,
     compile_bridge: bool = False,
     compile_blocks: bool = False,
+    vote_gain_max: float = 2.5,
     warmup: int = 5,
     steps: int = 20,
-    pass_weights: Tuple[float, ...] = (0.15, 0.25, 0.60),
+    pass_weights: Optional[Tuple[float, ...]] = None,
     profile: bool = False,
     prof_out: Optional[Path] = None,
 ) -> Dict[str, Any]:
@@ -127,12 +143,15 @@ def run_config(
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats(device)
 
-    cfg = BioHybridConfig.from_preset("loop_300m")
+    cfg = BioHybridConfig.from_preset(preset)
     cfg.max_seq_len = max(cfg.max_seq_len, seq_len)
     cfg.ce_chunk_toks = ce_chunk_toks
+    if pass_weights is None:
+        pass_weights = default_pass_weights(cfg.loop_passes)
 
     result: Dict[str, Any] = {
         "name": name,
+        "preset": preset,
         "batch_size": batch_size,
         "seq_len": seq_len,
         "grad_accum": grad_accum,
@@ -152,6 +171,7 @@ def run_config(
         model, opt, primal_layers = build_model_and_opt(
             cfg, device, fp8_scope, single_pass_vote, cache_loop_dequant, defer_vote_accum,
             total_steps=max(warmup + steps, 150),
+            vote_gain_max=vote_gain_max,
             compile_bridge=compile_bridge,
             compile_blocks=compile_blocks,
         )
@@ -245,17 +265,21 @@ def run_quality_smoke(
     train_arr: np.memmap,
     val_arr: np.memmap,
     device: torch.device,
+    preset: Optional[str] = None,
     steps: int = 150,
     lr_max: float = 1.5e-3,
-    vote_gain_max: float = 2.5,
+    vote_gain_max: float = 1.0,
+    pass_weights: Optional[Tuple[float, ...]] = None,
 ) -> Dict[str, Any]:
     gc.collect()
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats(device)
 
-    cfg = BioHybridConfig.from_preset("loop_300m")
+    preset_use = preset or cfg_dict.get("preset", "loop_300m")
+    cfg = BioHybridConfig.from_preset(preset_use)
     cfg.max_seq_len = max(cfg.max_seq_len, cfg_dict["seq_len"])
     cfg.ce_chunk_toks = cfg_dict["ce_chunk_toks"]
+    pw = pass_weights or default_pass_weights(cfg.loop_passes)
 
     model, opt, primal_layers = build_model_and_opt(
         cfg,
@@ -273,7 +297,7 @@ def run_quality_smoke(
 
     val_bs = max(1, min(4, cfg_dict["batch_size"]))
     val_start = eval_val_passes(model, val_arr, val_bs, cfg_dict["seq_len"], n_batches=4, device=device)
-    print(f"[Smoke-150 step   0] val={val_start}", flush=True)
+    print(f"[Smoke-{steps} step   0] val={val_start}", flush=True)
 
     rng = np.random.default_rng(2026)
     bs = cfg_dict["batch_size"]
@@ -299,7 +323,7 @@ def run_quality_smoke(
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                     loss, info = model.chunked_multipass_loss(
                         x, y,
-                        pass_weights=(0.15, 0.25, 0.60),
+                        pass_weights=pw,
                         aux_subsample=cfg_dict["aux_subsample"],
                         checkpoint_mode=cfg_dict["checkpoint_mode"],
                     )
@@ -315,18 +339,16 @@ def run_quality_smoke(
             rec = {
                 "step": step + 1,
                 "loss": round(tot_loss, 4),
-                "p1": round(last_info.get("p1", 0.0), 4),
-                "p2": round(last_info.get("p2", 0.0), 4),
-                "p3": round(last_info.get("p3", 0.0), 4),
+                **{f"p{i + 1}": round(last_info.get(f"p{i + 1}", 0.0), 4) for i in range(cfg.loop_passes)},
                 "tok_s": round(tps, 1),
                 "flip_pct": round(st.get("flip_pct", 0.0), 3),
                 "lr": round(st["lr"], 6),
                 "vote_gain": round(st["vote_gain"], 3),
             }
             history.append(rec)
+            pstr = " ".join(f"p{i + 1}={rec[f'p{i + 1}']:.3f}" for i in range(cfg.loop_passes))
             print(
-                f"[Smoke-150 step {step+1:3d}/{steps}] loss={tot_loss:.4f} "
-                f"(p1={rec['p1']:.3f} p2={rec['p2']:.3f} p3={rec['p3']:.3f}) | "
+                f"[Smoke-{steps} step {step+1:3d}/{steps}] loss={tot_loss:.4f} ({pstr}) | "
                 f"{tps:,.1f} tok/s | flip={rec['flip_pct']:.2f}%",
                 flush=True,
             )
@@ -336,7 +358,7 @@ def run_quality_smoke(
     sustained_tps = (steps * toks_per_step) / max(dt_total, 1e-6)
     peak_mb = torch.cuda.max_memory_allocated(device) / (1024 ** 2)
     val_end = eval_val_passes(model, val_arr, val_bs, T, n_batches=8, device=device)
-    print(f"[Smoke-150 DONE] {sustained_tps:,.1f} tok/s | peak={peak_mb:.1f} MB | val_end={val_end}", flush=True)
+    print(f"[Smoke-{steps} DONE] {sustained_tps:,.1f} tok/s | peak={peak_mb:.1f} MB | val_end={val_end}", flush=True)
 
     etas_hours = {
         label: round((toks / max(sustained_tps, 1.0)) / 3600.0, 2)
