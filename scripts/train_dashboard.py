@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import gzip
 import json
 import os
 import re
@@ -636,8 +637,15 @@ def make_handler(run_dir: Path):
             return
 
         def _send(self, code: int, body: bytes, ctype: str) -> None:
+            accept = self.headers.get("Accept-Encoding", "")
+            use_gzip = "gzip" in accept and len(body) > 512
+            if use_gzip:
+                body = gzip.compress(body, compresslevel=6)
             self.send_response(code)
             self.send_header("Content-Type", ctype)
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
