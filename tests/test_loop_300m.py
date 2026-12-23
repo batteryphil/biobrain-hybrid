@@ -125,3 +125,24 @@ def test_loop_multipass_loss_and_grads(ckpt_mode: str):
     assert m.kan_bridge.up_proj.weight.grad is not None
     assert m.kan_bridge.up_proj.weight.grad.abs().sum().item() > 0.0
     assert m.attn_res[-1].mix_gate.grad is not None
+
+
+def test_primal_export_bf16_strict_load():
+    from biobrain_hybrid.primal_ops import convert_to_primal_p3, export_bf16_state_dict
+
+    cfg = BioHybridConfig(
+        vocab_size=96, emb_dim=64, d_model=64, n_layers=8, ca3_layers=(3, 7),
+        n_heads_ca3=4, kv_heads_ca3=2, stp_heads=4, stp_dk=16, ffn_bio=128, ffn_ca3=128,
+        max_seq_len=32, ce_chunk_toks=16, loop_start=2, loop_end=6, loop_passes=2,
+        use_kan_bridge=True, bridge_rank=16, bridge_grid=8, use_attn_res=True,
+        attn_res_block_size=2, logit_softcap=30.0,
+    )
+    torch.manual_seed(0)
+    m = BioHybridForCausalLM(cfg).eval()
+    convert_to_primal_p3(m, fp8_scope="none", single_pass_vote=False, cache_loop_dequant=True)
+    sd = export_bf16_state_dict(m)
+    m2 = BioHybridForCausalLM(cfg).eval()
+    m2.load_state_dict(sd, strict=True)
+    x = torch.randint(0, 96, (1, 8))
+    with torch.no_grad():
+        assert torch.isfinite(m2(x)).all()

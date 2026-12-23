@@ -604,11 +604,66 @@ class PrimeP3Linear(nn.Module):
         self.flips_total.add_(n_flips_t)
         return int(n_flips_t.item()) if return_count else 0
 
+    @torch.no_grad()
+    def rebalance_rails(self, rail_frac_thresh: float = 0.25) -> int:
+        rebal = 0
+        dm = self.d_mul.data
+        drifted = (dm.abs() > 4.0) | ((dm.abs() < 0.25) & (dm.abs() > 1e-4))
+        if drifted.any():
+            factor = dm.abs().clamp(min=1e-4)
+            new_unit = (self.d_scale_unit * factor).clamp(min=1e-6)
+            self.d_scale_unit.copy_(torch.where(drifted, new_unit, self.d_scale_unit))
+            self.d_mul.data.copy_(torch.where(drifted, torch.where(dm < 0, -1.0, 1.0), dm))
+            rebal += int(drifted.sum().item())
+
+        qg = self.q_idx.view(self.out_features, self.in_features // 32, 32)
+        sat = ((qg == 0) | (qg == self.max_idx)).float().mean(dim=-1) > rail_frac_thresh
+        if sat.any():
+            d_cur = (self.d_scale_unit * self.d_mul.data).float()
+            w_cur = self.lut[qg.long()] * d_cur.unsqueeze(-1)
+            d_new = (d_cur * 1.15).clamp(min=1e-6)
+            mids = torch.tensor(P3_MIDS_LIST, device=qg.device, dtype=torch.float32)
+            q_new = torch.searchsorted(mids, w_cur / d_new.unsqueeze(-1)).to(torch.int8)
+            self.q_idx.copy_(torch.where(sat.unsqueeze(-1), q_new, qg).view_as(self.q_idx))
+            vb_g = self.vote_buf.view_as(qg)
+            self.vote_buf.copy_(torch.where(sat.unsqueeze(-1), torch.zeros_like(vb_g), vb_g).view_as(self.vote_buf))
+            self.d_scale_unit.copy_(torch.where(sat, self.d_scale_unit * 1.15, self.d_scale_unit))
+            rebal += int(sat.sum().item())
+        return rebal
+
     def persistent_bytes(self) -> int:
         # 1B q_idx + 1B vote_buf + 2B fp16 unit scale + 4B fp32 d_mul (per 32 params)
         n = self.q_idx.numel()
         n_g = n // 32
         return n * 2 + n_g * 6
+
+
+@torch.no_grad()
+def export_bf16_state_dict(model: nn.Module) -> Dict[str, torch.Tensor]:
+    """Materialize a PRIMAL-converted BioHybrid model into a strict-compatible BF16 state_dict."""
+    out: Dict[str, torch.Tensor] = {}
+    primal_prefixes: Dict[str, PrimeP3Linear] = {}
+    for name, mod in model.named_modules():
+        if isinstance(mod, PrimeP3Linear):
+            primal_prefixes[name] = mod
+
+    skip_prefixes = tuple(f"{p}." for p in primal_prefixes)
+    for k, v in model.state_dict().items():
+        if any(k.startswith(sp) for sp in skip_prefixes):
+            continue
+        out[k] = v.detach().to(device="cpu", dtype=torch.bfloat16) if v.is_floating_point() else v.detach().cpu()
+
+    for name, mod in primal_prefixes.items():
+        d_eff = (mod.d_scale_unit * mod.d_mul.detach()).to(torch.float32)
+        if mod.q_idx.is_cuda:
+            w = dequant_p3_bf16(mod.q_idx, d_eff, mod.lut).detach().cpu()
+        else:
+            qg = mod.q_idx.view(mod.out_features, mod.in_features // 32, 32).long()
+            w = (mod.lut[qg] * d_eff.unsqueeze(-1)).reshape(mod.out_features, mod.in_features).to(torch.bfloat16).cpu()
+        out[f"{name}.weight"] = w
+        if mod.bias is not None:
+            out[f"{name}.bias"] = mod.bias.detach().to(device="cpu", dtype=torch.bfloat16)
+    return out
 
 
 def _set_child(root: nn.Module, dotted: str, new_mod: nn.Module) -> None:
