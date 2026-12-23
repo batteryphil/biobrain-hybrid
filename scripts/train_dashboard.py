@@ -383,7 +383,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   </div>
   <div class="status-row">
     <div class="pill"><span class="dot" id="dot"></span><span id="state-lbl">—</span></div>
-    <button class="refresh" onclick="load()">↻ <span id="cd">5</span>s</button>
+    <button class="refresh" onclick="load()">↻ <span id="cd">15</span>s</button>
   </div>
 </header>
 
@@ -487,7 +487,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <div class="foot" id="foot">—</div>
 
 <script>
-let cd = 5;
+let cd = 15;
 function fmt(n, d=2) { return (n === null || n === undefined || isNaN(n)) ? "—" : Number(n).toFixed(d); }
 
 function drawLines(svgId, series, xKey) {
@@ -611,8 +611,8 @@ async function load() {
       : "None yet";
 
     document.getElementById("logtail").textContent = (d.log_tail || []).join("\n");
-    document.getElementById("foot").textContent = `Updated ${d.server_time} · 0 MB GPU VRAM · Auto-refresh 5s`;
-    cd = 5;
+    document.getElementById("foot").textContent = `Updated ${d.server_time} · 0 MB GPU VRAM · Auto-refresh 15s`;
+    cd = 15;
   } catch (e) {
     document.getElementById("state-lbl").textContent = "OFFLINE";
     document.getElementById("dot").className = "dot off";
