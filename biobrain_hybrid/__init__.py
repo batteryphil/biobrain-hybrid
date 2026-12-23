@@ -8,6 +8,7 @@ from .kernels import (
     fused_swiglu,
     verify_and_bench_kernels,
 )
+from .jepa import HybridJEPAPredictor, JEPAConfig, representation_metrics
 from .loop_bridge import BlockAttnRes, FastKANRecurrenceBridge
 from .modeling import BioHybridCache, BioHybridConfig, BioHybridForCausalLM
 
@@ -18,10 +19,13 @@ __all__ = [
     "BioHybridForCausalLM",
     "BlockAttnRes",
     "FastKANRecurrenceBridge",
+    "HybridJEPAPredictor",
+    "JEPAConfig",
     "fused_dual_exp_scan",
     "fused_gamma_6tick",
     "fused_point_lif_2tick",
     "fused_stp_memory",
     "fused_swiglu",
+    "representation_metrics",
     "verify_and_bench_kernels",
 ]
