@@ -31,6 +31,47 @@ RAILS_RE = re.compile(r"\[Rails\]\s+step=([\d,]+)\s+rebalanced=(\d+)")
 
 _GPU_CACHE_LOCK = threading.Lock()
 _GPU_CACHE: Dict[str, Any] = {"ts": 0.0, "data": {}}
+_WS_STATE: Dict[str, Any] = {"running": False, "last_err": None}
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_VENV_PY = Path("/home/phil/.gemini/antigravity/scratch/venv/bin/python")
+
+
+def _word_salad_watcher(run_dir: Path, poll_sec: float = 20.0) -> None:
+    script = _REPO_ROOT / "scripts" / "word_salad_cpu.py"
+    best = run_dir / "best_bf16.pt"
+    out = run_dir / "word_salad.json"
+    while True:
+        try:
+            if best.exists() and script.exists() and _VENV_PY.exists():
+                b_mtime = best.stat().st_mtime
+                prev_mtime = 0.0
+                if out.exists():
+                    try:
+                        prev = json.loads(out.read_text(encoding="utf-8"))
+                        prev_mtime = float((prev.get("latest") or {}).get("ckpt_mtime", 0.0))
+                    except Exception:
+                        prev_mtime = 0.0
+                if abs(b_mtime - prev_mtime) > 1.0 and (time.time() - b_mtime) >= 2.0:
+                    _WS_STATE["running"] = True
+                    _WS_STATE["last_err"] = None
+                    env = dict(os.environ)
+                    env["HIP_VISIBLE_DEVICES"] = ""
+                    env["CUDA_VISIBLE_DEVICES"] = ""
+                    env["PYTHONPATH"] = str(_REPO_ROOT)
+                    r = subprocess.run(
+                        ["nice", "-n", "15", str(_VENV_PY), str(script), "--run-dir", str(run_dir)],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=180,
+                    )
+                    if r.returncode != 0:
+                        _WS_STATE["last_err"] = (r.stderr or r.stdout or "failed")[-200:].strip()
+                    _WS_STATE["running"] = False
+        except Exception as e:
+            _WS_STATE["running"] = False
+            _WS_STATE["last_err"] = str(e)[:200]
+        time.sleep(poll_sec)
 
 
 def _read_gpu_stats(ttl_sec: float = 3.0) -> Dict[str, Any]:
@@ -238,6 +279,14 @@ def build_status(run_dir: Path) -> Dict[str, Any]:
     else:
         chart_steps = steps
 
+    ws_data: Dict[str, Any] = {}
+    ws_path = run_dir / "word_salad.json"
+    if ws_path.exists():
+        try:
+            ws_data = json.loads(ws_path.read_text(encoding="utf-8"))
+        except Exception:
+            ws_data = {}
+
     return {
         "server_time": datetime.datetime.now().strftime("%b %d, %I:%M:%S %p"),
         "run_name": run_dir.name,
@@ -259,6 +308,12 @@ def build_status(run_dir: Path) -> Dict[str, Any]:
         "evals": evals,
         "checkpoints": ckpts,
         "log_tail": log_tail,
+        "word_salad": {
+            "generating": _WS_STATE["running"],
+            "last_err": _WS_STATE["last_err"],
+            "latest": ws_data.get("latest"),
+            "history": ws_data.get("history", []),
+        },
     }
 
 
@@ -365,6 +420,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     padding: 6px 0; border-bottom: 1px solid #1d2938; font-size: 12px;
   }
   .ckpt-row:last-child { border-bottom: none; }
+  .ws-meta { font-size: 11px; color: var(--muted); font-weight: 500; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .ws-sel { background: #0c121a; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 2px 6px; font-size: 11px; }
+  .ws-item { background: #0c121a; border: 1px solid #1b2736; border-radius: 8px; padding: 8px 10px; margin-top: 8px; }
+  .ws-lbl { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--purple); margin-bottom: 3px; }
+  .ws-text { font-size: 12px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; color: var(--text); }
+  .ws-prompt { color: var(--cyan); font-weight: 600; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   details summary { cursor: pointer; font-size: 12px; font-weight: 700; color: var(--muted); }
   pre.log {
@@ -473,6 +534,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 </div>
 
 <div class="card">
+  <div class="chart-title" style="gap:8px;flex-wrap:wrap;">
+    <span>Word Salad <span style="color:var(--muted);font-weight:500;">(CPU · 0 VRAM)</span></span>
+    <span class="ws-meta">
+      <span id="ws-badge">Waiting…</span>
+      <select id="ws-sel" class="ws-sel" style="display:none" onchange="onWsSelect()"></select>
+    </span>
+  </div>
+  <div id="ws-body" style="font-size:12px;color:var(--muted);">No samples yet</div>
+</div>
+
+<div class="card">
   <div class="chart-title"><span>Saved Checkpoints</span><span id="ckpt-cnt" style="color:var(--muted)">0</span></div>
   <div id="ckpts" style="font-size:12px;color:var(--muted);">None yet</div>
 </div>
@@ -488,7 +560,58 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
 <script>
 let cd = 15;
+let wsHistory = [];
+let wsSelectedStep = null;
 function fmt(n, d=2) { return (n === null || n === undefined || isNaN(n)) ? "—" : Number(n).toFixed(d); }
+function esc(s) {
+  return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+}
+function renderWordSalad(ws) {
+  const badge = document.getElementById("ws-badge");
+  const sel = document.getElementById("ws-sel");
+  const body = document.getElementById("ws-body");
+  wsHistory = (ws && Array.isArray(ws.history)) ? ws.history : [];
+  if (ws && ws.generating) {
+    badge.textContent = "Generating on CPU…";
+  } else if (ws && ws.last_err && !wsHistory.length) {
+    badge.textContent = "Error";
+    body.textContent = ws.last_err;
+    return;
+  }
+  if (!wsHistory.length) {
+    if (!(ws && ws.generating)) badge.textContent = "Waiting for best_bf16.pt…";
+    sel.style.display = "none";
+    body.textContent = "Samples auto-generate on CPU whenever best_bf16.pt updates.";
+    return;
+  }
+  const latestStep = wsHistory[0].step;
+  if (wsSelectedStep === null || !wsHistory.some(h => h.step === wsSelectedStep)) {
+    wsSelectedStep = latestStep;
+  }
+  if (wsHistory.length > 1) {
+    sel.style.display = "inline-block";
+    sel.innerHTML = wsHistory.map(h =>
+      `<option value="${h.step}" ${h.step===wsSelectedStep?"selected":""}>step ${h.step} (${fmt(h.tokens_m,1)}M)</option>`
+    ).join("");
+  } else {
+    sel.style.display = "none";
+  }
+  const snap = wsHistory.find(h => h.step === wsSelectedStep) || wsHistory[0];
+  if (!(ws && ws.generating)) {
+    const ppl = snap.val_p2_ppl != null ? ` · PPL ${fmt(snap.val_p2_ppl, 2)}` : "";
+    badge.textContent = `step ${snap.step} · ${fmt(snap.tokens_m, 1)}M tok${ppl}`;
+  }
+  body.innerHTML = (snap.samples || []).map(s =>
+    `<div class="ws-item"><div class="ws-lbl">${esc(s.label)}</div><div class="ws-text"><span class="ws-prompt">${esc(s.prompt)}</span>${esc(s.completion)}</div></div>`
+  ).join("");
+}
+function onWsSelect() {
+  const v = Number(document.getElementById("ws-sel").value);
+  if (!isNaN(v)) {
+    wsSelectedStep = v;
+    renderWordSalad({generating: false, history: wsHistory});
+  }
+}
 
 function drawLines(svgId, series, xKey) {
   const svg = document.getElementById(svgId);
@@ -604,6 +727,8 @@ async function load() {
       ]);
     }
 
+    renderWordSalad(d.word_salad);
+
     const ck = d.checkpoints || [];
     document.getElementById("ckpt-cnt").textContent = ck.length;
     document.getElementById("ckpts").innerHTML = ck.length
@@ -675,6 +800,7 @@ def main() -> None:
 
     os.environ.setdefault("HIP_VISIBLE_DEVICES", "")
     run_dir = Path(args.run_dir)
+    threading.Thread(target=_word_salad_watcher, args=(run_dir,), daemon=True).start()
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(run_dir))
     print(f"[Dashboard] Serving {run_dir} at http://{args.host}:{args.port} (0 MB VRAM)", flush=True)
     srv.serve_forever()
