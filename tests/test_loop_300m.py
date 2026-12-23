@@ -146,3 +146,72 @@ def test_primal_export_bf16_strict_load():
     x = torch.randint(0, 96, (1, 8))
     with torch.no_grad():
         assert torch.isfinite(m2(x)).all()
+
+
+def test_rebalance_rails_ignores_bimodal_and_halves_votes_when_saturated():
+    from biobrain_hybrid.primal_ops import PrimeP3Linear
+
+    # 1. Normal bimodal occupancy (50% on outer bins 0/7) must NOT trigger rebalance.
+    lin = PrimeP3Linear(in_features=32, out_features=2, bias=False, init_std=0.02)
+    with torch.no_grad():
+        lin.q_idx.fill_(3)
+        lin.q_idx[:, :8] = 0
+        lin.q_idx[:, 8:16] = 7  # 16/32 = 50%
+        lin.vote_buf.fill_(9)
+        orig_unit = lin.d_scale_unit.clone()
+        orig_q = lin.q_idx.clone()
+        orig_vb = lin.vote_buf.clone()
+        rebal = lin.rebalance_rails()
+        assert rebal == 0
+        assert torch.equal(lin.d_scale_unit, orig_unit)
+        assert torch.equal(lin.q_idx, orig_q)
+        assert torch.equal(lin.vote_buf, orig_vb)
+
+    # 2. Saturated group (>=75% on bins 0/7) must trigger, pull 7->6 & 0->1, scale 1.30x,
+    #    and halve vote_buf symmetrically toward zero instead of wiping to 0.
+    with torch.no_grad():
+        lin.q_idx.fill_(3)
+        lin.q_idx[0, :12] = 0
+        lin.q_idx[0, 12:24] = 7  # row 0: 24/32 = 75% (triggers)
+        lin.q_idx[1, :10] = 0
+        lin.q_idx[1, 10:20] = 7  # row 1: 20/32 = 62.5% (untouched)
+        lin.vote_buf[0, :12] = -9
+        lin.vote_buf[0, 12:] = 10
+        lin.vote_buf[1].fill_(7)
+        orig_unit = lin.d_scale_unit.clone()
+        rebal = lin.rebalance_rails()
+        assert rebal == 1
+        assert (lin.q_idx[0, :12] == 1).all()
+        assert (lin.q_idx[0, 12:24] == 6).all()
+        assert (lin.q_idx[0, 24:] == 3).all()
+        assert torch.allclose(lin.d_scale_unit[0], orig_unit[0] * 1.30, rtol=1e-5, atol=1e-7)
+        assert torch.allclose(lin.d_scale_unit[1], orig_unit[1], rtol=0.0, atol=0.0)
+        assert (lin.vote_buf[0, :12] == -4).all()
+        assert (lin.vote_buf[0, 12:] == 5).all()
+        assert (lin.vote_buf[1] == 7).all()
+
+
+def test_primal_wsd_vote_gain_schedule():
+    from biobrain_hybrid.primal_ops import PrimalLoopOptimizer
+
+    m = torch.nn.Linear(32, 32, bias=False)
+    opt = PrimalLoopOptimizer(
+        m,
+        primal_layers=[],
+        lr_max=1.5e-3,
+        lr_min=1.5e-4,
+        vote_gain_max=1.0,
+        vote_gain_min=0.60,
+        vg_decay_start_frac=0.75,
+        warmup_steps=100,
+        total_steps=1100,  # 1000 post-warmup steps
+    )
+    _, vg_50 = opt._schedule(100 + 500)
+    _, vg_75 = opt._schedule(100 + 750)
+    _, vg_875 = opt._schedule(100 + 875)
+    lr_end, vg_end = opt._schedule(100 + 1000)
+    assert vg_50 == pytest.approx(1.0)
+    assert vg_75 == pytest.approx(1.0)
+    assert vg_875 == pytest.approx(0.80, abs=1e-4)
+    assert vg_end == pytest.approx(0.60)
+    assert lr_end == pytest.approx(1.5e-4)

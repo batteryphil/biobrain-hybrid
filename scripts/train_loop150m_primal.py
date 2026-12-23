@@ -201,14 +201,15 @@ def main() -> None:
     p.add_argument("--lr-min", type=float, default=1.5e-4)
     p.add_argument("--warmup", type=int, default=1000)
     p.add_argument("--vote-gain-max", type=float, default=1.0)
-    p.add_argument("--vote-gain-min", type=float, default=0.35)
+    p.add_argument("--vote-gain-min", type=float, default=0.60)
+    p.add_argument("--vg-decay-start-frac", type=float, default=0.75)
     p.add_argument("--aux-subsample", type=float, default=0.125)
     p.add_argument("--jepa-lambda", type=float, default=0.025)
     p.add_argument("--jepa-mode", type=str, default="vicreg")
     p.add_argument("--jepa-start-step", type=int, default=1500)
     p.add_argument("--jepa-warmup", type=int, default=1000)
     p.add_argument("--jepa-anneal-frac", type=float, default=0.15)
-    p.add_argument("--rebalance-every", type=int, default=500)
+    p.add_argument("--rebalance-every", type=int, default=2500)
     p.add_argument("--log-every", type=int, default=250)
     p.add_argument("--eval-every", type=int, default=2500)
     p.add_argument("--eval-batches", type=int, default=32)
@@ -267,6 +268,7 @@ def main() -> None:
         lr_min=args.lr_min,
         vote_gain_max=args.vote_gain_max,
         vote_gain_min=args.vote_gain_min,
+        vg_decay_start_frac=args.vg_decay_start_frac,
         warmup_steps=args.warmup,
         total_steps=args.steps,
     )

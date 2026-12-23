@@ -605,7 +605,7 @@ class PrimeP3Linear(nn.Module):
         return int(n_flips_t.item()) if return_count else 0
 
     @torch.no_grad()
-    def rebalance_rails(self, rail_frac_thresh: float = 0.25) -> int:
+    def rebalance_rails(self, rail_frac_thresh: float = 0.75, scale_factor: float = 1.30) -> int:
         rebal = 0
         dm = self.d_mul.data
         drifted = (dm.abs() > 4.0) | ((dm.abs() < 0.25) & (dm.abs() > 1e-4))
@@ -617,17 +617,18 @@ class PrimeP3Linear(nn.Module):
             rebal += int(drifted.sum().item())
 
         qg = self.q_idx.view(self.out_features, self.in_features // 32, 32)
-        sat = ((qg == 0) | (qg == self.max_idx)).float().mean(dim=-1) > rail_frac_thresh
+        sat = ((qg == 0) | (qg == self.max_idx)).float().mean(dim=-1) >= rail_frac_thresh
         if sat.any():
             d_cur = (self.d_scale_unit * self.d_mul.data).float()
             w_cur = self.lut[qg.long()] * d_cur.unsqueeze(-1)
-            d_new = (d_cur * 1.15).clamp(min=1e-6)
+            d_new = (d_cur * scale_factor).clamp(min=1e-6)
             mids = torch.tensor(P3_MIDS_LIST, device=qg.device, dtype=torch.float32)
             q_new = torch.searchsorted(mids, w_cur / d_new.unsqueeze(-1)).to(torch.int8)
             self.q_idx.copy_(torch.where(sat.unsqueeze(-1), q_new, qg).view_as(self.q_idx))
             vb_g = self.vote_buf.view_as(qg)
-            self.vote_buf.copy_(torch.where(sat.unsqueeze(-1), torch.zeros_like(vb_g), vb_g).view_as(self.vote_buf))
-            self.d_scale_unit.copy_(torch.where(sat, self.d_scale_unit * 1.15, self.d_scale_unit))
+            vb_half = torch.trunc(vb_g.float() * 0.5).to(torch.int8)
+            self.vote_buf.copy_(torch.where(sat.unsqueeze(-1), vb_half, vb_g).view_as(self.vote_buf))
+            self.d_scale_unit.copy_(torch.where(sat, self.d_scale_unit * scale_factor, self.d_scale_unit))
             rebal += int(sat.sum().item())
         return rebal
 
@@ -755,6 +756,7 @@ class PrimalLoopOptimizer:
         weight_decay: float = 0.05,
         vote_gain_max: float = 2.5,
         vote_gain_min: float = 1.0,
+        vg_decay_start_frac: float = 0.0,
         threshold: int = 12,
         max_flip_frac: float = 0.04,
         warmup_steps: int = 30,
@@ -766,6 +768,7 @@ class PrimalLoopOptimizer:
         self.lr_min = lr_min
         self.vote_gain_max = vote_gain_max
         self.vote_gain_min = vote_gain_min
+        self.vg_decay_start_frac = float(min(max(vg_decay_start_frac, 0.0), 0.99))
         self.threshold = threshold
         self.max_flip_frac = max_flip_frac
         self.warmup_steps = max(1, warmup_steps)
@@ -798,10 +801,14 @@ class PrimalLoopOptimizer:
             return self.lr_max * frac, self.vote_gain_max * max(0.25, frac)
         prog = min(1.0, float(step - self.warmup_steps) / float(max(1, self.total_steps - self.warmup_steps)))
         c = 0.5 * (1.0 + math.cos(math.pi * prog))
-        return (
-            self.lr_min + (self.lr_max - self.lr_min) * c,
-            self.vote_gain_min + (self.vote_gain_max - self.vote_gain_min) * c,
-        )
+        lr = self.lr_min + (self.lr_max - self.lr_min) * c
+        if prog <= self.vg_decay_start_frac:
+            vg = self.vote_gain_max
+        else:
+            vg_prog = min(1.0, (prog - self.vg_decay_start_frac) / max(1e-6, 1.0 - self.vg_decay_start_frac))
+            c_vg = 0.5 * (1.0 + math.cos(math.pi * vg_prog))
+            vg = self.vote_gain_min + (self.vote_gain_max - self.vote_gain_min) * c_vg
+        return lr, vg
 
     def zero_grad(self) -> None:
         self.aux_opt.zero_grad(set_to_none=True)
