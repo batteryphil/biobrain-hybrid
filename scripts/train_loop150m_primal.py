@@ -255,7 +255,7 @@ def main() -> None:
     cfg.max_seq_len = max(cfg.max_seq_len, args.seq_len)
     cfg.to_json(out_dir / "config.json")
 
-    model = BioHybridForCausalLM(cfg).to(device=device, dtype=torch.bfloat16)
+    model = BioHybridForCausalLM(cfg).to(device=device, dtype=torch.float32)
     base_params = model.count_params()
     kv_kb = round(model.kv_cache_bytes_per_tok_bf16() / 1024.0, 2)
     primal_layers = convert_to_primal_p3(
@@ -285,7 +285,7 @@ def main() -> None:
             ema_decay=0.995,
             tap="post_coda",
         )
-        jepa = HybridJEPAPredictor(cfg.d_model, jcfg).to(device=device, dtype=torch.bfloat16)
+        jepa = HybridJEPAPredictor(cfg.d_model, jcfg).to(device=device, dtype=torch.float32)
         jepa_opt = torch.optim.AdamW(jepa.parameters(), lr=args.lr_max, betas=(0.9, 0.95), weight_decay=0.01, fused=True)
 
     toks_per_step = args.batch_size * args.grad_accum * args.seq_len
@@ -307,6 +307,13 @@ def main() -> None:
     print(f"[Init] {args.preset} | params={run_meta['params']['total']/1e6:.2f}M | kv={run_meta['kv_cache_kb_per_tok']} KB/tok | pools={pool_summary}", flush=True)
     print(f"[Init] Target={args.steps:,} steps = {args.steps * toks_per_step / 1e9:.3f}B tokens | PRIMAL mem={run_meta['primal_memory']['total_est_mb']:.1f} MB", flush=True)
 
+    def _upcast_opt_fp32(opt_sd: Dict) -> Dict:
+        for st in opt_sd.get("state", {}).values():
+            for k, v in list(st.items()):
+                if torch.is_tensor(v) and v.is_floating_point() and v.dtype != torch.float32:
+                    st[k] = v.float()
+        return opt_sd
+
     start_step = 0
     best_ppl = float("inf")
     rng = np.random.default_rng(args.seed)
@@ -314,17 +321,20 @@ def main() -> None:
     if args.resume and latest_path.exists():
         ck = torch.load(latest_path, map_location=device, weights_only=False)
         model.load_state_dict(ck["model"])
-        opt_p.aux_opt.load_state_dict(ck["aux_opt"])
+        opt_p.aux_opt.load_state_dict(_upcast_opt_fp32(ck["aux_opt"]))
         opt_p.step_count = int(ck["step"])
         start_step = int(ck["step"])
         best_ppl = float(ck.get("best_ppl", float("inf")))
         saved_milestones = set(ck.get("saved_milestones", []))
         if jepa is not None and ck.get("jepa") is not None:
             jepa.load_state_dict(ck["jepa"])
-            jepa_opt.load_state_dict(ck["jepa_opt"])
+            jepa_opt.load_state_dict(_upcast_opt_fp32(ck["jepa_opt"]))
         if "np_rng_state" in ck:
             rng.bit_generator.state = ck["np_rng_state"]
         print(f"[Resume] step={start_step:,}/{args.steps:,} | best_ppl={best_ppl:.3f} | milestones={sorted(saved_milestones)}", flush=True)
+    assert model.norm_f.weight.dtype == torch.float32 and model.emb.weight.dtype == torch.float32
+    aux_fp32 = sum(p.numel() for p in model.parameters() if p.dtype == torch.float32)
+    print(f"[Dtype] aux_fp32_params={aux_fp32/1e6:.2f}M (emb/norm/kan/attn_res/d_mul in FP32 master, body in 3-bit PRIMAL)", flush=True)
 
     metrics_path = out_dir / "metrics.jsonl"
     t_run = time.perf_counter()

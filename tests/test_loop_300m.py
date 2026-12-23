@@ -215,3 +215,35 @@ def test_primal_wsd_vote_gain_schedule():
     assert vg_875 == pytest.approx(0.80, abs=1e-4)
     assert vg_end == pytest.approx(0.60)
     assert lr_end == pytest.approx(1.5e-4)
+
+
+def test_fp32_master_weights_avoid_bf16_norm_freeze():
+    from biobrain_hybrid.primal_ops import PrimalLoopOptimizer, convert_to_primal_p3, export_bf16_state_dict
+
+    cfg = BioHybridConfig(
+        vocab_size=96, emb_dim=64, d_model=64, n_layers=8, ca3_layers=(3, 7),
+        n_heads_ca3=4, kv_heads_ca3=2, stp_heads=4, stp_dk=16, ffn_bio=128, ffn_ca3=128,
+        max_seq_len=32, ce_chunk_toks=16, loop_start=2, loop_end=6, loop_passes=2,
+        use_kan_bridge=True, bridge_rank=16, bridge_grid=8, use_attn_res=True,
+        attn_res_block_size=2, logit_softcap=30.0,
+    )
+    torch.manual_seed(0)
+    m = BioHybridForCausalLM(cfg).float().train()
+    pl = convert_to_primal_p3(m, fp8_scope="none", single_pass_vote=False, cache_loop_dequant=True)
+    assert m.emb.weight.dtype == torch.float32
+    assert m.norm_f.weight.dtype == torch.float32
+    assert m.kan_bridge.alpha.dtype == torch.float32
+    assert pl[0].d_mul.dtype == torch.float32
+
+    opt_p = PrimalLoopOptimizer(m, primal_layers=[], lr_max=1.5e-3, lr_min=1.5e-4, warmup_steps=1, total_steps=10)
+    # Simulate non-zero gradient on norm_f.weight and confirm step moves it past BF16 half-ULP (0.00391).
+    m.norm_f.weight.grad = torch.ones_like(m.norm_f.weight) * 0.1
+    opt_p.step(return_flip_pct=False)
+    assert not torch.equal(m.norm_f.weight, torch.ones_like(m.norm_f.weight))
+    assert (m.norm_f.weight - 1.0).abs().mean().item() > 1e-4
+
+    sd_bf16 = export_bf16_state_dict(m)
+    assert sd_bf16["emb.weight"].dtype == torch.bfloat16
+    assert sd_bf16["norm_f.weight"].dtype == torch.bfloat16
+    m2 = BioHybridForCausalLM(cfg).eval()
+    m2.load_state_dict(sd_bf16, strict=True)

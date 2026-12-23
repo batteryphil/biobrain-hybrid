@@ -519,6 +519,8 @@ class BioHybridForCausalLM(nn.Module):
         checkpoint_mode: str = "none",
     ):
         x = self.emb(ids)
+        if x.is_cuda and torch.is_autocast_enabled():
+            x = x.to(torch.get_autocast_dtype("cuda"))
         if self.factorized:
             x = self.emb_up(x)
 
