@@ -8,13 +8,16 @@ from .kernels import (
     fused_swiglu,
     verify_and_bench_kernels,
 )
+from .loop_bridge import BlockAttnRes, FastKANRecurrenceBridge
 from .modeling import BioHybridCache, BioHybridConfig, BioHybridForCausalLM
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __all__ = [
     "BioHybridCache",
     "BioHybridConfig",
     "BioHybridForCausalLM",
+    "BlockAttnRes",
+    "FastKANRecurrenceBridge",
     "fused_dual_exp_scan",
     "fused_gamma_6tick",
     "fused_point_lif_2tick",

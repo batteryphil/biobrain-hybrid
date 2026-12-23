@@ -16,8 +16,10 @@ from typing import Dict, List, Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 from .kernels import fused_dual_exp_scan, fused_stp_memory, fused_swiglu
+from .loop_bridge import BlockAttnRes, FastKANRecurrenceBridge
 
 
 @dataclass
@@ -36,6 +38,15 @@ class BioHybridConfig:
     max_seq_len: int = 1024
     tied_embeddings: bool = True
     ce_chunk_toks: int = 2048
+    loop_start: int = 0
+    loop_end: int = 0
+    loop_passes: int = 1
+    use_kan_bridge: bool = False
+    bridge_rank: int = 256
+    bridge_grid: int = 8
+    use_attn_res: bool = False
+    attn_res_block_size: int = 4
+    logit_softcap: float = 0.0
 
     @classmethod
     def from_preset(cls, name: str) -> "BioHybridConfig":
@@ -48,6 +59,16 @@ class BioHybridConfig:
                 ca3_layers=(3, 7, 11, 15), n_heads_ca3=12, kv_heads_ca3=None,
                 stp_heads=16, stp_dk=32, ffn_bio=1792, ffn_ca3=1536, max_seq_len=2048,
                 tied_embeddings=True,
+            )
+        if key in ("loop_300m", "loop300m"):
+            return cls(
+                vocab_size=49152, emb_dim=1152, d_model=1152, n_layers=16,
+                ca3_layers=(3, 7, 11, 15), n_heads_ca3=18, kv_heads_ca3=6,
+                stp_heads=24, stp_dk=32, ffn_bio=3200, ffn_ca3=3200, max_seq_len=2048,
+                tied_embeddings=True,
+                loop_start=4, loop_end=12, loop_passes=3,
+                use_kan_bridge=True, bridge_rank=256, bridge_grid=8,
+                use_attn_res=True, attn_res_block_size=4, logit_softcap=30.0,
             )
         if key == "350m":
             return cls(
@@ -70,7 +91,7 @@ class BioHybridConfig:
                 stp_heads=64, stp_dk=32, ffn_bio=11520, ffn_ca3=12800, max_seq_len=8192,
                 tied_embeddings=False,
             )
-        raise ValueError(f"Unknown preset '{name}'. Choose from: 50m, 150m, 350m, 1.5b, 7b.")
+        raise ValueError(f"Unknown preset '{name}'. Choose from: 50m, 150m, loop_300m, 350m, 1.5b, 7b.")
 
     def to_json(self, path: str | Path) -> None:
         d = asdict(self)
@@ -91,6 +112,9 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if hasattr(F, "rms_norm"):
+            w = self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
+            return F.rms_norm(x, (x.shape[-1],), w, self.eps)
         rms = x.float().pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
         return (x.float() * rms * self.weight.float()).to(x.dtype)
 
@@ -142,8 +166,8 @@ class STPMemory(nn.Module):
         B, T, _ = x.shape
         H, K = self.n_heads, self.d_k
         h = self.norm(x)
-        q = F.normalize(self.w_q(h).view(B, T, H, K).float(), dim=-1, eps=1e-5).to(h.dtype)
-        k = F.normalize(self.w_k(h).view(B, T, H, K).float(), dim=-1, eps=1e-5).to(h.dtype)
+        q = F.normalize(self.w_q(h).view(B, T, H, K), dim=-1, eps=1e-5)
+        k = F.normalize(self.w_k(h).view(B, T, H, K), dim=-1, eps=1e-5)
         v = self.w_v(h).view(B, T, H, K)
         g = torch.sigmoid(self.w_depl(h)).unsqueeze(-1)
         a = 0.72 + 0.265 * torch.sigmoid(self.decay_logit.float())
@@ -289,6 +313,11 @@ class BioHybridCache:
     ca3_k: Dict[int, torch.Tensor]
     ca3_v: Dict[int, torch.Tensor]
     pos: int = 0
+    pass_stp_S: Optional[Dict[Tuple[int, int], torch.Tensor]] = None
+    pass_scan_hf: Optional[Dict[Tuple[int, int], torch.Tensor]] = None
+    pass_scan_hs: Optional[Dict[Tuple[int, int], torch.Tensor]] = None
+    pass_ca3_k: Optional[Dict[Tuple[int, int], torch.Tensor]] = None
+    pass_ca3_v: Optional[Dict[Tuple[int, int], torch.Tensor]] = None
 
 
 class BioRecurrentBlock(nn.Module):
@@ -369,6 +398,33 @@ class BioHybridForCausalLM(nn.Module):
                 for i in range(config.n_layers)
             ]
         )
+        self.is_looped = config.loop_passes > 1 and config.loop_end > config.loop_start
+        if self.is_looped and config.use_kan_bridge:
+            self.kan_bridge: Optional[FastKANRecurrenceBridge] = FastKANRecurrenceBridge(
+                d_model=config.d_model,
+                bottleneck_rank=config.bridge_rank,
+                grid_size=config.bridge_grid,
+                num_loop_passes=config.loop_passes,
+            )
+        else:
+            self.kan_bridge = None
+
+        if self.is_looped and config.use_attn_res:
+            bsize = max(1, config.attn_res_block_size)
+            n_pre = max(0, config.loop_start)
+            n_core = max(0, config.loop_end - config.loop_start)
+            n_coda = max(0, config.n_layers - config.loop_end)
+            n_ar = (
+                math.ceil(n_pre / bsize)
+                + config.loop_passes * math.ceil(n_core / bsize)
+                + math.ceil(n_coda / bsize)
+            )
+            self.attn_res: Optional[nn.ModuleList] = nn.ModuleList(
+                [BlockAttnRes(config.d_model, max_blocks=n_ar + 1) for _ in range(n_ar)]
+            )
+        else:
+            self.attn_res = None
+
         self.norm_f = RMSNorm(config.d_model)
         if not config.tied_embeddings:
             self.lm_head = nn.Linear(config.emb_dim, config.vocab_size, bias=False)
@@ -378,48 +434,227 @@ class BioHybridForCausalLM(nn.Module):
 
     def _init_weights(self) -> None:
         nn.init.normal_(self.emb.weight, mean=0.0, std=0.02)
+        eff_layers = self.config.n_layers
+        if self.is_looped:
+            eff_layers += (self.config.loop_passes - 1) * (self.config.loop_end - self.config.loop_start)
         for name, m in self.named_modules():
+            if "kan_bridge" in name or "attn_res" in name:
+                continue
             if isinstance(m, nn.Linear):
                 std = 0.02
                 if name.endswith(("w_out", "attn.out", "w_down")):
-                    std = 0.02 / math.sqrt(2 * self.config.n_layers)
+                    std = 0.02 / math.sqrt(2 * eff_layers)
                 nn.init.normal_(m.weight, mean=0.0, std=std)
                 if m.bias is not None and "w_depl" not in name:
                     nn.init.zeros_(m.bias)
 
+    def _apply_softcap(self, logits: torch.Tensor) -> torch.Tensor:
+        sc = self.config.logit_softcap
+        if sc > 0.0:
+            return torch.tanh(logits / sc) * sc
+        return logits
+
     def _proj_head(self, h: torch.Tensor) -> torch.Tensor:
         if self.lm_head is not None:
-            return self.lm_head(h)
-        return F.linear(h, self.emb.weight)
+            logits = self.lm_head(h)
+        else:
+            logits = F.linear(h, self.emb.weight)
+        return self._apply_softcap(logits)
 
-    def forward_hidden(self, ids: torch.Tensor, zero_stp: bool = False) -> torch.Tensor:
+    def _run_block(self, blk: nn.Module, x: torch.Tensor, zero_stp: bool, ckpt: bool) -> torch.Tensor:
+        if ckpt and self.training and torch.is_grad_enabled():
+            return torch_checkpoint(blk, x, zero_stp, use_reentrant=False)
+        return blk(x, zero_stp=zero_stp)
+
+    def _run_segment(
+        self,
+        start: int,
+        end: int,
+        x: torch.Tensor,
+        zero_stp: bool,
+        ckpt_block: bool,
+        bs: Optional[List[torch.Tensor]],
+        ar_idx: int,
+    ) -> Tuple[torch.Tensor, int]:
+        bsize = max(1, self.config.attn_res_block_size)
+        for offset, li in enumerate(range(start, end)):
+            x = self._run_block(self.blocks[li], x, zero_stp=zero_stp, ckpt=ckpt_block)
+            if self.attn_res is not None and bs is not None:
+                if (offset + 1) % bsize == 0 or (li + 1) == end:
+                    x = self.attn_res[ar_idx](x, bs)
+                    bs.append(x)
+                    ar_idx += 1
+        return x, ar_idx
+
+    def _run_core_pass(
+        self,
+        p: int,
+        x: torch.Tensor,
+        zero_stp: bool,
+        ckpt_block: bool,
+        bs: Optional[List[torch.Tensor]],
+        ar_idx: int,
+    ) -> Tuple[torch.Tensor, int]:
+        if p > 0 and self.kan_bridge is not None:
+            x = self.kan_bridge(x, pass_idx=p - 1)
+        return self._run_segment(
+            self.config.loop_start, self.config.loop_end, x, zero_stp, ckpt_block, bs, ar_idx
+        )
+
+    def forward_hidden(
+        self,
+        ids: torch.Tensor,
+        zero_stp: bool = False,
+        return_pass_hiddens: bool = False,
+        checkpoint_mode: str = "none",
+    ):
         x = self.emb(ids)
         if self.factorized:
             x = self.emb_up(x)
-        for blk in self.blocks:
-            x = blk(x, zero_stp=zero_stp)
+
+        if not self.is_looped:
+            ckpt_blk = checkpoint_mode == "block"
+            for blk in self.blocks:
+                x = self._run_block(blk, x, zero_stp=zero_stp, ckpt=ckpt_blk)
+            h = self.norm_f(x)
+            if self.factorized:
+                h = self.head_dn(h)
+            return (h, [h]) if return_pass_hiddens else h
+
+        ckpt_blk = checkpoint_mode == "block"
+        ckpt_pass_all = checkpoint_mode == "pass" and self.training and torch.is_grad_enabled()
+        ckpt_pass_0 = checkpoint_mode == "pass0" and self.training and torch.is_grad_enabled()
+        ckpt_pass_01 = checkpoint_mode == "pass01" and self.training and torch.is_grad_enabled()
+        bs: Optional[List[torch.Tensor]] = [] if self.attn_res is not None else None
+        ar_idx = 0
+
+        # Prelude
+        x, ar_idx = self._run_segment(0, self.config.loop_start, x, zero_stp, ckpt_blk, bs, ar_idx)
+
+        # Looped middle core
+        pass_hiddens: List[torch.Tensor] = []
+        bsize = max(1, self.config.attn_res_block_size)
+        n_core = self.config.loop_end - self.config.loop_start
+        ar_per_pass = math.ceil(n_core / bsize) if self.attn_res is not None else 0
+        for p in range(self.config.loop_passes):
+            ckpt_this_pass = ckpt_pass_all or (ckpt_pass_0 and p == 0) or (ckpt_pass_01 and p in (0, 1))
+            if ckpt_this_pass:
+                if bs is not None:
+                    # Checkpoint pure block pass; AttnRes operates cleanly outside with stacked snapshot
+                    x_in = x
+                    prev_len = len(bs)
+                    if p > 0 and self.kan_bridge is not None:
+                        x_in = self.kan_bridge(x_in, pass_idx=p - 1)
+                    bs_snap = tuple(bs)
+                    ar_start = ar_idx
+
+                    def _pass_fn(inp: torch.Tensor, *prev_states: torch.Tensor, _ar0: int = ar_start):
+                        cur = inp
+                        local_bs = list(prev_states)
+                        ai = _ar0
+                        for off, li in enumerate(range(self.config.loop_start, self.config.loop_end)):
+                            cur = self.blocks[li](cur, zero_stp=zero_stp)
+                            if (off + 1) % bsize == 0 or (li + 1) == self.config.loop_end:
+                                cur = self.attn_res[ai](cur, local_bs)
+                                local_bs.append(cur)
+                                ai += 1
+                        return (cur, *local_bs[prev_len:])
+
+                    outs = torch_checkpoint(_pass_fn, x_in, *bs_snap, use_reentrant=False)
+                    x = outs[0]
+                    bs.extend(outs[1:])
+                    ar_idx += ar_per_pass
+                else:
+                    def _pass_no_ar(inp: torch.Tensor, _p: int = p):
+                        cur = inp
+                        if _p > 0 and self.kan_bridge is not None:
+                            cur = self.kan_bridge(cur, pass_idx=_p - 1)
+                        for li in range(self.config.loop_start, self.config.loop_end):
+                            cur = self.blocks[li](cur, zero_stp=zero_stp)
+                        return cur
+
+                    x = torch_checkpoint(_pass_no_ar, x, use_reentrant=False)
+            else:
+                x, ar_idx = self._run_core_pass(p, x, zero_stp, ckpt_blk, bs, ar_idx)
+            if return_pass_hiddens:
+                pass_hiddens.append(x)
+
+        # Coda
+        x, ar_idx = self._run_segment(self.config.loop_end, self.config.n_layers, x, zero_stp, ckpt_blk, bs, ar_idx)
+
         h = self.norm_f(x)
         if self.factorized:
             h = self.head_dn(h)
+        if return_pass_hiddens:
+            return h, pass_hiddens
         return h
 
     def forward(self, ids: torch.Tensor, zero_stp: bool = False) -> torch.Tensor:
         return self._proj_head(self.forward_hidden(ids, zero_stp=zero_stp))
 
-    def chunked_loss(
-        self, ids: torch.Tensor, targets: torch.Tensor, zero_stp: bool = False
-    ) -> torch.Tensor:
-        h = self.forward_hidden(ids, zero_stp=zero_stp)
-        h_flat = h.reshape(-1, self.config.emb_dim)
-        y_flat = targets.reshape(-1)
+    def _chunked_ce(self, h_flat: torch.Tensor, y_flat: torch.Tensor) -> torch.Tensor:
         n_toks = y_flat.numel()
         chunk = self.config.ce_chunk_toks
-        loss_sum = torch.zeros((), device=ids.device, dtype=torch.float32)
+        loss_sum = torch.zeros((), device=h_flat.device, dtype=torch.float32)
         for start in range(0, n_toks, chunk):
             end = min(start + chunk, n_toks)
-            logits_c = self._proj_head(h_flat[start:end]).float()
-            loss_sum = loss_sum + F.cross_entropy(logits_c, y_flat[start:end], reduction="sum")
+            if self.lm_head is not None:
+                logits_c = self.lm_head(h_flat[start:end])
+            else:
+                logits_c = F.linear(h_flat[start:end], self.emb.weight)
+            sc = self.config.logit_softcap
+            if sc > 0.0:
+                logits_c = torch.tanh(logits_c * (1.0 / sc)) * sc
+            loss_sum = loss_sum + F.cross_entropy(logits_c.float(), y_flat[start:end], reduction="sum")
         return loss_sum / float(n_toks)
+
+    def chunked_loss(
+        self, ids: torch.Tensor, targets: torch.Tensor, zero_stp: bool = False, checkpoint_mode: str = "none"
+    ) -> torch.Tensor:
+        h = self.forward_hidden(ids, zero_stp=zero_stp, checkpoint_mode=checkpoint_mode)
+        return self._chunked_ce(h.reshape(-1, self.config.emb_dim), targets.reshape(-1))
+
+    def chunked_multipass_loss(
+        self,
+        ids: torch.Tensor,
+        targets: torch.Tensor,
+        pass_weights: Tuple[float, ...] = (0.15, 0.25, 0.60),
+        aux_subsample: float = 0.25,
+        zero_stp: bool = False,
+        checkpoint_mode: str = "none",
+    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        h_final, pass_hiddens = self.forward_hidden(
+            ids, zero_stp=zero_stp, return_pass_hiddens=True, checkpoint_mode=checkpoint_mode
+        )
+        y_flat = targets.reshape(-1)
+        n_toks = y_flat.numel()
+        losses_info: Dict[str, float] = {}
+
+        l_final = self._chunked_ce(h_final.reshape(-1, self.config.emb_dim), y_flat)
+        w_final = float(pass_weights[-1]) if pass_weights else 1.0
+        total_loss = w_final * l_final
+        losses_info[f"p{len(pass_hiddens)}"] = float(l_final.detach().item())
+
+        stride = max(1, int(round(1.0 / max(aux_subsample, 1e-4)))) if aux_subsample < 1.0 else 1
+        for p in range(len(pass_hiddens) - 1):
+            wp = float(pass_weights[p]) if p < len(pass_weights) else 0.0
+            if wp <= 0.0:
+                continue
+            hp_flat = pass_hiddens[p].reshape(-1, self.config.d_model)
+            if stride > 1:
+                hp_sel = hp_flat[p % stride :: stride]
+                y_sel = y_flat[p % stride :: stride]
+            else:
+                hp_sel = hp_flat
+                y_sel = y_flat
+            hp_n = self.norm_f(hp_sel)
+            if self.factorized:
+                hp_n = self.head_dn(hp_n)
+            lp = self._chunked_ce(hp_n, y_sel)
+            total_loss = total_loss + wp * lp
+            losses_info[f"p{p + 1}"] = float(lp.detach().item())
+
+        return total_loss, losses_info
 
     def count_params(self) -> Dict[str, int]:
         total = sum(p.numel() for p in self.parameters())
@@ -430,14 +665,26 @@ class BioHybridForCausalLM(nn.Module):
             vocab += self.lm_head.weight.numel()
         return {"total": total, "vocab": vocab, "body": total - vocab}
 
+    def _logical_layer_passes(self) -> List[Tuple[int, int]]:
+        if not self.is_looped:
+            return [(i, 0) for i in range(self.config.n_layers)]
+        seq: List[Tuple[int, int]] = [(i, 0) for i in range(self.config.loop_start)]
+        for p in range(self.config.loop_passes):
+            for i in range(self.config.loop_start, self.config.loop_end):
+                seq.append((i, p))
+        for i in range(self.config.loop_end, self.config.n_layers):
+            seq.append((i, 0))
+        return seq
+
     def kv_cache_bytes_per_tok_bf16(self) -> int:
         kv_h = self.config.kv_heads_ca3 if self.config.kv_heads_ca3 is not None else self.config.n_heads_ca3
         head_dim = self.config.d_model // self.config.n_heads_ca3
-        return 2 * len(self.ca3_set) * kv_h * head_dim * 2
+        n_ca3_passes = sum(1 for i, _ in self._logical_layer_passes() if i in self.ca3_set)
+        return 2 * n_ca3_passes * kv_h * head_dim * 2
 
     def stp_state_fixed_bytes_fp32(self) -> int:
-        n_bio = self.config.n_layers - len(self.ca3_set)
-        return n_bio * self.config.stp_heads * self.config.stp_dk * self.config.stp_dk * 4
+        n_bio_passes = sum(1 for i, _ in self._logical_layer_passes() if i not in self.ca3_set)
+        return n_bio_passes * self.config.stp_heads * self.config.stp_dk * self.config.stp_dk * 4
 
     def init_cache(
         self,
@@ -452,22 +699,96 @@ class BioHybridForCausalLM(nn.Module):
             dtype = self.emb.weight.dtype
         kv_h = cfg.kv_heads_ca3 if cfg.kv_heads_ca3 is not None else cfg.n_heads_ca3
         head_dim = cfg.d_model // cfg.n_heads_ca3
-        stp_S = {
-            i: torch.zeros(batch_size, cfg.stp_heads, cfg.stp_dk, cfg.stp_dk, device=device, dtype=torch.float32)
-            for i in range(cfg.n_layers)
-            if i not in self.ca3_set
+        if not self.is_looped:
+            stp_S = {
+                i: torch.zeros(batch_size, cfg.stp_heads, cfg.stp_dk, cfg.stp_dk, device=device, dtype=torch.float32)
+                for i in range(cfg.n_layers)
+                if i not in self.ca3_set
+            }
+            scan_hf = [torch.zeros(batch_size, cfg.d_model, device=device, dtype=torch.float32) for _ in range(cfg.n_layers)]
+            scan_hs = [torch.zeros(batch_size, cfg.d_model, device=device, dtype=torch.float32) for _ in range(cfg.n_layers)]
+            ca3_k = {
+                i: torch.zeros(batch_size, kv_h, cfg.max_seq_len, head_dim, device=device, dtype=dtype)
+                for i in self.ca3_set
+            }
+            ca3_v = {
+                i: torch.zeros(batch_size, kv_h, cfg.max_seq_len, head_dim, device=device, dtype=dtype)
+                for i in self.ca3_set
+            }
+            return BioHybridCache(stp_S=stp_S, scan_hf=scan_hf, scan_hs=scan_hs, ca3_k=ca3_k, ca3_v=ca3_v, pos=0)
+
+        slots = self._logical_layer_passes()
+        pass_stp_S = {
+            key: torch.zeros(batch_size, cfg.stp_heads, cfg.stp_dk, cfg.stp_dk, device=device, dtype=torch.float32)
+            for key in slots
+            if key[0] not in self.ca3_set
         }
-        scan_hf = [torch.zeros(batch_size, cfg.d_model, device=device, dtype=torch.float32) for _ in range(cfg.n_layers)]
-        scan_hs = [torch.zeros(batch_size, cfg.d_model, device=device, dtype=torch.float32) for _ in range(cfg.n_layers)]
-        ca3_k = {
-            i: torch.zeros(batch_size, kv_h, cfg.max_seq_len, head_dim, device=device, dtype=dtype)
-            for i in self.ca3_set
+        pass_scan_hf = {
+            key: torch.zeros(batch_size, cfg.d_model, device=device, dtype=torch.float32)
+            for key in slots
         }
-        ca3_v = {
-            i: torch.zeros(batch_size, kv_h, cfg.max_seq_len, head_dim, device=device, dtype=dtype)
-            for i in self.ca3_set
+        pass_scan_hs = {
+            key: torch.zeros(batch_size, cfg.d_model, device=device, dtype=torch.float32)
+            for key in slots
         }
-        return BioHybridCache(stp_S=stp_S, scan_hf=scan_hf, scan_hs=scan_hs, ca3_k=ca3_k, ca3_v=ca3_v, pos=0)
+        pass_ca3_k = {
+            key: torch.zeros(batch_size, kv_h, cfg.max_seq_len, head_dim, device=device, dtype=dtype)
+            for key in slots
+            if key[0] in self.ca3_set
+        }
+        pass_ca3_v = {
+            key: torch.zeros(batch_size, kv_h, cfg.max_seq_len, head_dim, device=device, dtype=dtype)
+            for key in slots
+            if key[0] in self.ca3_set
+        }
+        return BioHybridCache(
+            stp_S={}, scan_hf=[], scan_hs=[], ca3_k={}, ca3_v={}, pos=0,
+            pass_stp_S=pass_stp_S, pass_scan_hf=pass_scan_hf, pass_scan_hs=pass_scan_hs,
+            pass_ca3_k=pass_ca3_k, pass_ca3_v=pass_ca3_v,
+        )
+
+    def _step_segment(
+        self,
+        start: int,
+        end: int,
+        pass_idx: int,
+        x: torch.Tensor,
+        cache: BioHybridCache,
+        pos: int,
+        zero_stp: bool,
+        bs: Optional[List[torch.Tensor]],
+        ar_idx: int,
+    ) -> Tuple[torch.Tensor, int]:
+        bsize = max(1, self.config.attn_res_block_size)
+        for offset, i in enumerate(range(start, end)):
+            key = (i, pass_idx)
+            blk = self.blocks[i]
+            if i in self.ca3_set:
+                x, hf_n, hs_n = blk.step(
+                    x,
+                    cache.pass_ca3_k[key],
+                    cache.pass_ca3_v[key],
+                    cache.pass_scan_hf[key],
+                    cache.pass_scan_hs[key],
+                    pos,
+                )
+            else:
+                x, s_n, hf_n, hs_n = blk.step(
+                    x,
+                    cache.pass_stp_S[key],
+                    cache.pass_scan_hf[key],
+                    cache.pass_scan_hs[key],
+                    zero_stp=zero_stp,
+                )
+                cache.pass_stp_S[key] = s_n
+            cache.pass_scan_hf[key] = hf_n
+            cache.pass_scan_hs[key] = hs_n
+            if self.attn_res is not None and bs is not None:
+                if (offset + 1) % bsize == 0 or (i + 1) == end:
+                    x = self.attn_res[ar_idx](x, bs)
+                    bs.append(x)
+                    ar_idx += 1
+        return x, ar_idx
 
     def forward_step(
         self, tok_ids_1: torch.Tensor, cache: BioHybridCache, zero_stp: bool = False
@@ -477,14 +798,28 @@ class BioHybridForCausalLM(nn.Module):
         if self.factorized:
             x = self.emb_up(x)
         pos = cache.pos
-        for i, blk in enumerate(self.blocks):
-            if i in self.ca3_set:
-                x, hf_n, hs_n = blk.step(x, cache.ca3_k[i], cache.ca3_v[i], cache.scan_hf[i], cache.scan_hs[i], pos)
-            else:
-                x, s_n, hf_n, hs_n = blk.step(x, cache.stp_S[i], cache.scan_hf[i], cache.scan_hs[i], zero_stp=zero_stp)
-                cache.stp_S[i] = s_n
-            cache.scan_hf[i] = hf_n
-            cache.scan_hs[i] = hs_n
+        if not self.is_looped:
+            for i, blk in enumerate(self.blocks):
+                if i in self.ca3_set:
+                    x, hf_n, hs_n = blk.step(x, cache.ca3_k[i], cache.ca3_v[i], cache.scan_hf[i], cache.scan_hs[i], pos)
+                else:
+                    x, s_n, hf_n, hs_n = blk.step(x, cache.stp_S[i], cache.scan_hf[i], cache.scan_hs[i], zero_stp=zero_stp)
+                    cache.stp_S[i] = s_n
+                cache.scan_hf[i] = hf_n
+                cache.scan_hs[i] = hs_n
+        else:
+            bs: Optional[List[torch.Tensor]] = [] if self.attn_res is not None else None
+            ar_idx = 0
+            x, ar_idx = self._step_segment(0, self.config.loop_start, 0, x, cache, pos, zero_stp, bs, ar_idx)
+            for p in range(self.config.loop_passes):
+                if p > 0 and self.kan_bridge is not None:
+                    x = self.kan_bridge(x, pass_idx=p - 1)
+                x, ar_idx = self._step_segment(
+                    self.config.loop_start, self.config.loop_end, p, x, cache, pos, zero_stp, bs, ar_idx
+                )
+            x, ar_idx = self._step_segment(
+                self.config.loop_end, self.config.n_layers, 0, x, cache, pos, zero_stp, bs, ar_idx
+            )
         cache.pos = pos + 1
         h = self.norm_f(x)
         if self.factorized:
