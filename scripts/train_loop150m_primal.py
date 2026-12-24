@@ -260,6 +260,12 @@ def main() -> None:
     p.add_argument("--q8-cooldown-frac", type=float, default=0.20)
     p.add_argument("--q8-rail-trigger", type=int, default=122)
     p.add_argument("--q8-grow-factor", type=float, default=1.15)
+    p.add_argument(
+        "--q8-loop-gain-exp",
+        type=float,
+        default=1.0,
+        help="Exponent on loop_passes divisor for Q8 vote_gain (1.0=linear, 0.5=sqrt)",
+    )
     args = p.parse_args()
 
     assert torch.cuda.is_available(), "ROCm GPU required"
@@ -330,6 +336,7 @@ def main() -> None:
             total_steps=args.steps,
             cooldown_frac=args.q8_cooldown_frac,
             grad_accum=args.grad_accum,
+            loop_gain_exp=args.q8_loop_gain_exp,
         )
     else:
         primal_layers = convert_to_primal_p3(

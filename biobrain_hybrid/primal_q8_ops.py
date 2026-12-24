@@ -544,6 +544,7 @@ class PrimalQ8LoopOptimizer:
         total_steps: int = 122070,
         cooldown_frac: float = 0.20,
         grad_accum: int = 1,
+        loop_gain_exp: float = 1.0,
     ):
         self.model = model
         self.primal_layers = primal_layers
@@ -563,6 +564,7 @@ class PrimalQ8LoopOptimizer:
         self.total_steps = max(1, int(total_steps))
         self.cooldown_frac = float(min(max(cooldown_frac, 0.0), 0.95))
         self.grad_accum = max(1, int(grad_accum))
+        self.loop_gain_exp = float(loop_gain_exp)
         self.step_count = 0
         self.total_discrete_elems = sum(m.q.numel() for m in primal_layers)
 
@@ -616,7 +618,7 @@ class PrimalQ8LoopOptimizer:
         for pg in self.aux_opt.param_groups:
             pg["lr"] = lr
         for m in self.primal_layers:
-            m.vote_gain = gain / float(self.grad_accum * m.loop_passes)
+            m.vote_gain = gain / float(self.grad_accum * (float(m.loop_passes) ** self.loop_gain_exp))
             m.vote_clip = self.vote_clip
         return lr, gain, th, dec
 
