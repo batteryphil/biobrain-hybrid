@@ -35,6 +35,37 @@ from biobrain_hybrid.primal_ops import (
     export_bf16_state_dict,
     primal_step_context,
 )
+from biobrain_hybrid.primal_q8_ops import (
+    PrimalQ8LoopOptimizer,
+    convert_to_primal_q8,
+    export_q8_bf16_state_dict,
+)
+
+
+def _extract_p3_fp32_state_dict(cfg: BioHybridConfig, p3_sd: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+    """Dequantize a P3 checkpoint state_dict into exact FP32 BioHybrid weights on CPU."""
+    from biobrain_hybrid.primal_ops import PrimeP3Linear
+
+    tmp = BioHybridForCausalLM(cfg).float().cpu()
+    convert_to_primal_p3(tmp, fp8_scope="none", single_pass_vote=False, cache_loop_dequant=True)
+    tmp.load_state_dict(p3_sd)
+
+    out: Dict[str, torch.Tensor] = {}
+    p3_mods = {name: mod for name, mod in tmp.named_modules() if isinstance(mod, PrimeP3Linear)}
+    skip_pfxs = tuple(f"{p}." for p in p3_mods)
+    for k, v in tmp.state_dict().items():
+        if any(k.startswith(sp) for sp in skip_pfxs):
+            continue
+        out[k] = v.detach().float().cpu() if v.is_floating_point() else v.detach().cpu()
+
+    with torch.no_grad():
+        for name, mod in p3_mods.items():
+            d_eff = (mod.d_scale_unit * mod.d_mul.detach()).to(torch.float32)
+            qg = mod.q_idx.view(mod.out_features, mod.in_features // 32, 32).long()
+            out[f"{name}.weight"] = (mod.lut[qg] * d_eff.unsqueeze(-1)).reshape(mod.out_features, mod.in_features).float().cpu()
+            if mod.bias is not None:
+                out[f"{name}.bias"] = mod.bias.detach().float().cpu()
+    return out
 
 
 def _load_pool(patterns: List[str], min_tokens: int = 2048) -> List[Tuple[str, np.memmap]]:
@@ -219,6 +250,16 @@ def main() -> None:
     p.add_argument("--mem-fraction", type=float, default=0.92)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--resume", action="store_true")
+    p.add_argument("--primal-mode", type=str, default="p3", choices=["p3", "q8"])
+    p.add_argument("--upgrade-from-p3", type=str, default=None)
+    p.add_argument("--q8-threshold-start", type=int, default=12)
+    p.add_argument("--q8-threshold-end", type=int, default=18)
+    p.add_argument("--q8-decay-start", type=float, default=0.90)
+    p.add_argument("--q8-decay-end", type=float, default=0.96)
+    p.add_argument("--q8-discrete-wd", type=float, default=0.02)
+    p.add_argument("--q8-cooldown-frac", type=float, default=0.20)
+    p.add_argument("--q8-rail-trigger", type=int, default=122)
+    p.add_argument("--q8-grow-factor", type=float, default=1.15)
     args = p.parse_args()
 
     assert torch.cuda.is_available(), "ROCm GPU required"
@@ -258,20 +299,53 @@ def main() -> None:
     model = BioHybridForCausalLM(cfg).to(device=device, dtype=torch.float32)
     base_params = model.count_params()
     kv_kb = round(model.kv_cache_bytes_per_tok_bf16() / 1024.0, 2)
-    primal_layers = convert_to_primal_p3(
-        model, fp8_scope="none", single_pass_vote=False, cache_loop_dequant=True, vote_gain=args.vote_gain_max
-    )
-    opt_p = PrimalLoopOptimizer(
-        model,
-        primal_layers,
-        lr_max=args.lr_max,
-        lr_min=args.lr_min,
-        vote_gain_max=args.vote_gain_max,
-        vote_gain_min=args.vote_gain_min,
-        vg_decay_start_frac=args.vg_decay_start_frac,
-        warmup_steps=args.warmup,
-        total_steps=args.steps,
-    )
+    use_q8 = args.primal_mode == "q8"
+    export_fn = export_q8_bf16_state_dict if use_q8 else export_bf16_state_dict
+    latest_path = out_dir / ("latest_primal_q8.pt" if use_q8 else "latest_primal.pt")
+
+    upgrade_ck: Optional[Dict] = None
+    if use_q8 and args.upgrade_from_p3 and (not (args.resume and latest_path.exists())):
+        up_path = Path(args.upgrade_from_p3)
+        assert up_path.exists(), f"--upgrade-from-p3 not found: {up_path}"
+        upgrade_ck = torch.load(up_path, map_location="cpu", weights_only=False)
+        fp32_sd = _extract_p3_fp32_state_dict(cfg, upgrade_ck["model"])
+        model.load_state_dict(fp32_sd, strict=True)
+        del fp32_sd
+
+    if use_q8:
+        primal_layers = convert_to_primal_q8(model, headroom=1.05, cache_loop_dequant=True, scale_aware_votes=True)
+        opt_p = PrimalQ8LoopOptimizer(
+            model,
+            primal_layers,
+            lr_max=args.lr_max,
+            lr_min=args.lr_min,
+            vote_gain_start=args.vote_gain_max,
+            vote_gain_end=args.vote_gain_min,
+            threshold_start=args.q8_threshold_start,
+            threshold_end=args.q8_threshold_end,
+            decay_start=args.q8_decay_start,
+            decay_end=args.q8_decay_end,
+            discrete_wd=args.q8_discrete_wd,
+            warmup_steps=args.warmup,
+            total_steps=args.steps,
+            cooldown_frac=args.q8_cooldown_frac,
+            grad_accum=args.grad_accum,
+        )
+    else:
+        primal_layers = convert_to_primal_p3(
+            model, fp8_scope="none", single_pass_vote=False, cache_loop_dequant=True, vote_gain=args.vote_gain_max
+        )
+        opt_p = PrimalLoopOptimizer(
+            model,
+            primal_layers,
+            lr_max=args.lr_max,
+            lr_min=args.lr_min,
+            vote_gain_max=args.vote_gain_max,
+            vote_gain_min=args.vote_gain_min,
+            vg_decay_start_frac=args.vg_decay_start_frac,
+            warmup_steps=args.warmup,
+            total_steps=args.steps,
+        )
 
     jepa: Optional[HybridJEPAPredictor] = None
     jepa_opt: Optional[torch.optim.AdamW] = None
@@ -317,7 +391,6 @@ def main() -> None:
     start_step = 0
     best_ppl = float("inf")
     rng = np.random.default_rng(args.seed)
-    latest_path = out_dir / "latest_primal.pt"
     if args.resume and latest_path.exists():
         ck = torch.load(latest_path, map_location=device, weights_only=False)
         model.load_state_dict(ck["model"])
@@ -331,10 +404,27 @@ def main() -> None:
             jepa_opt.load_state_dict(_upcast_opt_fp32(ck["jepa_opt"]))
         if "np_rng_state" in ck:
             rng.bit_generator.state = ck["np_rng_state"]
-        print(f"[Resume] step={start_step:,}/{args.steps:,} | best_ppl={best_ppl:.3f} | milestones={sorted(saved_milestones)}", flush=True)
+        if use_q8:
+            opt_p._apply_schedule(start_step)
+        print(f"[Resume] ({args.primal_mode}) step={start_step:,}/{args.steps:,} | best_ppl={best_ppl:.3f} | milestones={sorted(saved_milestones)}", flush=True)
+    elif upgrade_ck is not None:
+        opt_p.step_count = int(upgrade_ck["step"])
+        start_step = int(upgrade_ck["step"])
+        best_ppl = float(upgrade_ck.get("best_ppl", float("inf")))
+        saved_milestones = set(upgrade_ck.get("saved_milestones", []))
+        if jepa is not None and upgrade_ck.get("jepa") is not None:
+            jepa.load_state_dict(upgrade_ck["jepa"])
+            jepa_opt.load_state_dict(_upcast_opt_fp32(upgrade_ck["jepa_opt"]))
+        if "np_rng_state" in upgrade_ck:
+            rng.bit_generator.state = upgrade_ck["np_rng_state"]
+        opt_p._apply_schedule(start_step)
+        del upgrade_ck
+        body_m = sum(m.q.numel() for m in primal_layers) / 1e6
+        print(f"[Upgrade P3->Q8] step={start_step:,}/{args.steps:,} | best_ppl={best_ppl:.3f} | body={body_m:.2f}M in V3_Q8_0 (2.06 B/param, 256 levels)", flush=True)
     assert model.norm_f.weight.dtype == torch.float32 and model.emb.weight.dtype == torch.float32
     aux_fp32 = sum(p.numel() for p in model.parameters() if p.dtype == torch.float32)
-    print(f"[Dtype] aux_fp32_params={aux_fp32/1e6:.2f}M (emb/norm/kan/attn_res/d_mul in FP32 master, body in 3-bit PRIMAL)", flush=True)
+    body_desc = "V3_Q8_0 PRIMAL" if use_q8 else "3-bit PRIMAL"
+    print(f"[Dtype] aux_fp32_params={aux_fp32/1e6:.2f}M (emb/norm/kan/attn_res in FP32 master, body in {body_desc})", flush=True)
 
     metrics_path = out_dir / "metrics.jsonl"
     t_run = time.perf_counter()
@@ -403,7 +493,10 @@ def main() -> None:
                 jepa.update_ema()
 
         if args.rebalance_every > 0 and cur % args.rebalance_every == 0:
-            rebal = sum(m.rebalance_rails() for m in primal_layers)
+            if use_q8:
+                rebal = opt_p.rebalance_scales(rail_trigger=args.q8_rail_trigger, grow_factor=args.q8_grow_factor)
+            else:
+                rebal = sum(m.rebalance_rails() for m in primal_layers)
             if rebal > 0:
                 print(f"  [Rails] step={cur:,} rebalanced={rebal}", flush=True)
 
@@ -447,13 +540,13 @@ def main() -> None:
             )
             if ev["val_p2_ppl"] < best_ppl:
                 best_ppl = ev["val_p2_ppl"]
-                _atomic_save(export_bf16_state_dict(model), out_dir / "best_bf16.pt")
+                _atomic_save(export_fn(model), out_dir / "best_bf16.pt")
                 print(f"  [BEST] Updated best_bf16.pt (val_p2_ppl={best_ppl:.2f})", flush=True)
 
             for ms in need_ms:
                 label = f"{ms/1e9:.0f}B" if ms % 1_000_000_000 == 0 else f"{ms/1e6:.0f}M"
                 ms_path = out_dir / f"ckpt_{label}_bf16.pt"
-                _atomic_save(export_bf16_state_dict(model), ms_path)
+                _atomic_save(export_fn(model), ms_path)
                 saved_milestones.add(ms)
                 print(f"  [MILESTONE] Saved {ms_path.name}", flush=True)
 
@@ -469,7 +562,7 @@ def main() -> None:
             }
             _atomic_save(ck, latest_path)
 
-    _atomic_save(export_bf16_state_dict(model), out_dir / "final_3B_bf16.pt")
+    _atomic_save(export_fn(model), out_dir / "final_3B_bf16.pt")
     print(f"[DONE] Saved final_3B_bf16.pt | best_val_p2_ppl={best_ppl:.2f}", flush=True)
 
 
