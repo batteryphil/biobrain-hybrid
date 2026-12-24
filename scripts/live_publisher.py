@@ -23,17 +23,37 @@ def _sanitize_status(raw: str) -> str:
     return json.dumps(data, separators=(",", ":"))
 
 
-def push_once(url: str, gist_id: str, last_hash: str) -> tuple[str, str]:
+def _meaningful_digest(data: dict) -> str:
+    key = {
+        "step": (data.get("latest") or {}).get("step"),
+        "eval_n": len(data.get("evals") or []),
+        "ws_step": ((data.get("word_salad") or {}).get("latest") or {}).get("step"),
+        "alive": (data.get("proc") or {}).get("alive"),
+        "pid": (data.get("proc") or {}).get("pid"),
+        "ckpt_n": len(data.get("checkpoints") or []),
+    }
+    return hashlib.sha256(json.dumps(key, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def push_once(
+    url: str,
+    gist_id: str,
+    last_hash: str,
+    last_push_ts: float,
+    heartbeat: float,
+) -> tuple[str, float, str]:
     t0 = time.perf_counter()
     with urllib.request.urlopen(url, timeout=8) as resp:
         raw = resp.read().decode("utf-8")
     compact = _sanitize_status(raw)
-    digest = hashlib.sha256(compact.encode("utf-8")).hexdigest()
-    if digest == last_hash:
-        return last_hash, "unchanged"
-
     data = json.loads(compact)
+    digest = _meaningful_digest(data)
+    now = time.monotonic()
+    if digest == last_hash and (now - last_push_ts) < heartbeat:
+        return last_hash, last_push_ts, "unchanged"
+
     step = (data.get("latest") or {}).get("step", "?")
+    reason = "change" if digest != last_hash else "heartbeat"
     payload = json.dumps({"files": {"status.json": {"content": compact}}}).encode("utf-8")
     r = subprocess.run(
         ["gh", "api", "-X", "PATCH", f"/gists/{gist_id}", "--input", "-"],
@@ -46,8 +66,8 @@ def push_once(url: str, gist_id: str, last_hash: str) -> tuple[str, str]:
         raise RuntimeError(f"gh api PATCH failed ({r.returncode}): {err}")
     dt = time.perf_counter() - t0
     kb = len(compact) / 1024.0
-    print(f"[LivePub] pushed step={step} ({kb:.1f} KB) in {dt:.2f}s", flush=True)
-    return digest, "pushed"
+    print(f"[LivePub] pushed ({reason}) step={step} ({kb:.1f} KB) in {dt:.2f}s", flush=True)
+    return digest, now, "pushed"
 
 
 def main() -> None:
@@ -55,20 +75,32 @@ def main() -> None:
     p.add_argument("--url", default="http://127.0.0.1:4195/api/status")
     p.add_argument("--gist-id-file", default="/home/phil/.config/biobrain-live/gist_id")
     p.add_argument("--interval", type=float, default=30.0)
+    p.add_argument("--heartbeat", type=float, default=600.0)
     args = p.parse_args()
 
     gist_id = Path(args.gist_id_file).read_text(encoding="utf-8").strip()
     if not gist_id:
         raise ValueError(f"Empty gist id in {args.gist_id_file}")
-    print(f"[LivePub] Publishing {args.url} -> gist {gist_id} every {args.interval:.0f}s (0 MB VRAM)", flush=True)
+    print(
+        f"[LivePub] Publishing {args.url} -> gist {gist_id} (poll {args.interval:.0f}s, heartbeat {args.heartbeat:.0f}s, 0 MB VRAM)",
+        flush=True,
+    )
 
     last_hash = ""
+    last_push_ts = 0.0
     while True:
+        sleep_sec = args.interval
         try:
-            last_hash, _ = push_once(args.url, gist_id, last_hash)
+            last_hash, last_push_ts, _ = push_once(
+                args.url, gist_id, last_hash, last_push_ts, args.heartbeat
+            )
         except Exception as e:
-            print(f"[LivePub] WARN: {e}", flush=True)
-        time.sleep(args.interval)
+            msg = str(e)
+            print(f"[LivePub] WARN: {msg}", flush=True)
+            if "rate limit" in msg.lower():
+                sleep_sec = 300.0
+                print(f"[LivePub] backing off {sleep_sec:.0f}s for GitHub rate limit", flush=True)
+        time.sleep(sleep_sec)
 
 
 if __name__ == "__main__":
