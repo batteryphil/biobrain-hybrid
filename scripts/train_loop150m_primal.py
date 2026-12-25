@@ -266,6 +266,12 @@ def main() -> None:
         default=1.0,
         help="Exponent on loop_passes divisor for Q8 vote_gain (1.0=linear, 0.5=sqrt)",
     )
+    p.add_argument(
+        "--q8-max-d",
+        type=float,
+        default=0.50,
+        help="Hard ceiling on Q8 block scale d in rebalance_scales (0 disables)",
+    )
     args = p.parse_args()
 
     assert torch.cuda.is_available(), "ROCm GPU required"
@@ -501,7 +507,11 @@ def main() -> None:
 
         if args.rebalance_every > 0 and cur % args.rebalance_every == 0:
             if use_q8:
-                rebal = opt_p.rebalance_scales(rail_trigger=args.q8_rail_trigger, grow_factor=args.q8_grow_factor)
+                rebal = opt_p.rebalance_scales(
+                    rail_trigger=args.q8_rail_trigger,
+                    grow_factor=args.q8_grow_factor,
+                    max_d=args.q8_max_d,
+                )
             else:
                 rebal = sum(m.rebalance_rails() for m in primal_layers)
             if rebal > 0:

@@ -395,23 +395,29 @@ class PrimeQ8Linear(nn.Module):
         threshold: int = 12,
         error_feedback: bool = True,
         blk_chunk: int = 262144,
+        max_d: float = 0.50,
     ) -> int:
         """Virtual-weight-invariant block-scale expansion preserving w_virt = (q + v/T) * d."""
         q_blk = self.q.view(-1, QK)
         d_flat = self.d.view(-1)
         v_blk = self.vote_buf.view(-1, QK)
         n_blk = q_blk.shape[0]
+        cap_d = min(65000.0, float(max_d)) if (max_d is not None and max_d > 0.0) else 65000.0
         total_rebal = 0
         for b0 in range(0, n_blk, blk_chunk):
             b1 = min(n_blk, b0 + blk_chunk)
             qb_sub = q_blk[b0:b1]
-            idx_local = (qb_sub.abs().amax(dim=-1) >= rail_trigger).nonzero(as_tuple=False).squeeze(-1)
+            d_sub = d_flat[b0:b1]
+            hit = qb_sub.abs().amax(dim=-1) >= rail_trigger
+            if max_d is not None and max_d > 0.0:
+                hit = hit & (d_sub.float() < float(max_d))
+            idx_local = hit.nonzero(as_tuple=False).squeeze(-1)
             n_sub = int(idx_local.numel())
             if n_sub == 0:
                 continue
             idx = idx_local + b0
             old_d = d_flat[idx].float()
-            new_d = (old_d * grow_factor).clamp(max=65000.0).to(torch.float16)
+            new_d = (old_d * grow_factor).clamp(max=cap_d).to(torch.float16)
             ratio = (old_d / new_d.float().clamp(min=1e-6)).unsqueeze(-1)
             q_exact = q_blk[idx].float() * ratio
             q_round = torch.round(q_exact).clamp(-127, 127)
@@ -648,7 +654,7 @@ class PrimalQ8LoopOptimizer:
         return out
 
     @torch.no_grad()
-    def rebalance_scales(self, rail_trigger: int = 122, grow_factor: float = 1.15) -> int:
+    def rebalance_scales(self, rail_trigger: int = 122, grow_factor: float = 1.15, max_d: float = 0.50) -> int:
         _, _, th, _ = self._schedule_full(self.step_count)
         return sum(
             m.rebalance_scales(
@@ -656,6 +662,7 @@ class PrimalQ8LoopOptimizer:
                 grow_factor=grow_factor,
                 threshold=th,
                 error_feedback=self.error_feedback,
+                max_d=max_d,
             )
             for m in self.primal_layers
         )
