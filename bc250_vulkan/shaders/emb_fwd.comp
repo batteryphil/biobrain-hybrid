@@ -1,0 +1,20 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Embedding Forward: Out[i, j] = f16(Emb[ids[i], j])
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint M, D; } p;
+layout(std430, binding = 0) readonly buffer BufIDs { uint data[]; } IDs;
+layout(std430, binding = 1) readonly buffer BufEmb { float data[]; } Emb;
+layout(std430, binding = 2) writeonly buffer BufOut { float16_t data[]; } Out;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.M * p.D) return;
+    uint r = idx / p.D;
+    uint c = idx - r * p.D;
+    uint tok = IDs.data[r];
+    Out.data[idx] = float16_t(Emb.data[tok * p.D + c]);
+}

@@ -1,0 +1,55 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+// Virtual-weight-invariant QK=32 block-scale expansion preserving w_virt = (q + v/T) * d
+// 1 thread per QK=32 block!
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint n_blocks;
+    int rail_trigger;
+    float grow_factor;
+    int threshold;
+    float max_d;
+    uint do_ef;
+} p;
+
+layout(std430, binding = 0) buffer BufQ  { int8_t data[]; } Q;
+layout(std430, binding = 1) buffer BufD  { float16_t data[]; } D;
+layout(std430, binding = 2) buffer BufVB { int8_t data[]; } VB;
+layout(std430, binding = 3) buffer BufCnt { uint data[]; } Cnt;
+
+void main() {
+    uint blk = gl_GlobalInvocationID.x;
+    if (blk >= p.n_blocks) return;
+    float old_d = float(D.data[blk]);
+    if (p.max_d > 0.0 && old_d >= p.max_d) return;
+
+    uint base = blk * 32u;
+    int amax = 0;
+    for (uint i = 0u; i < 32u; ++i) {
+        amax = max(amax, abs(int(Q.data[base + i])));
+    }
+    if (amax < p.rail_trigger) return;
+
+    float cap_d = (p.max_d > 0.0) ? min(65000.0, p.max_d) : 65000.0;
+    float16_t new_d_h = float16_t(min(old_d * p.grow_factor, cap_d));
+    float new_d = max(float(new_d_h), 1e-6);
+    float ratio = old_d / new_d;
+
+    for (uint i = 0u; i < 32u; ++i) {
+        float q_exact = float(int(Q.data[base + i])) * ratio;
+        float q_round = clamp(round(q_exact), -127.0, 127.0);
+        if (p.do_ef != 0u && p.threshold > 0) {
+            float v_old = float(int(VB.data[base + i]));
+            float v_comp = clamp(round((q_exact - q_round) * float(p.threshold) + v_old * ratio), -127.0, 127.0);
+            VB.data[base + i] = int8_t(int(v_comp));
+        }
+        Q.data[base + i] = int8_t(int(q_round));
+    }
+    D.data[blk] = new_d_h;
+    atomicAdd(Cnt.data[0], 1u);
+}

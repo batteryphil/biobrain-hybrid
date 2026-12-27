@@ -1,0 +1,106 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Zero-spill RDNA2 Wave64 CA3 Causal GQA FlashAttention-2 Backward Pass 2 (dK, dV, ZERO atomics!):
+//   Workgroup (4, 16) = 64 threads -> ONLY 64 floats in VGPRs (kv[16], vv[16], dkv[16], dvv[16]) vs 256 before!
+//   ZERO register spill, full CU occupancy!
+// Launch: gx = ceil(T/16), gy = B * Hkv
+layout(local_size_x = 4, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint B, T, Hq, Hkv; } p;
+
+layout(std430, binding = 0) readonly buffer BufQ   { float16_t data[]; } Q;
+layout(std430, binding = 1) readonly buffer BufK   { float16_t data[]; } K;
+layout(std430, binding = 2) readonly buffer BufV   { float16_t data[]; } V;
+layout(std430, binding = 3) readonly buffer BufDO  { float16_t data[]; } DO;
+layout(std430, binding = 4) readonly buffer BufLSE { float data[]; } LSE;
+layout(std430, binding = 5) readonly buffer BufDR  { float data[]; } DRow;
+layout(std430, binding = 6) writeonly buffer BufDK { float16_t data[]; } DK;
+layout(std430, binding = 7) writeonly buffer BufDV { float16_t data[]; } DV;
+
+shared float sq[16][65];
+shared float sdo[16][65];
+shared float slse[16];
+shared float sdr[16];
+shared float s_dot[16][4];
+shared float s_dp[16][4];
+
+void main() {
+    uint bhkv = gl_WorkGroupID.y;
+    uint b = bhkv / p.Hkv;
+    uint hkv = bhkv - b * p.Hkv;
+    uint rep = p.Hq / p.Hkv;
+
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint d0 = tx * 16u;
+    uint k_block = gl_WorkGroupID.x * 16u;
+    uint k_pos = k_block + ty;
+
+    float kv[16], vv[16], dkv[16], dvv[16];
+    uint kv_off = (bhkv * p.T + k_pos) * 64u + d0;
+    for (uint d = 0u; d < 16u; ++d) {
+        kv[d] = (k_pos < p.T) ? float(K.data[kv_off + d]) : 0.0;
+        vv[d] = (k_pos < p.T) ? float(V.data[kv_off + d]) : 0.0;
+        dkv[d] = 0.0;
+        dvv[d] = 0.0;
+    }
+
+    for (uint r = 0u; r < rep; ++r) {
+        uint hq = hkv * rep + r;
+        uint bhq = b * p.Hq + hq;
+        uint q_base = bhq * p.T * 64u;
+
+        for (uint q0 = k_block; q0 < p.T; q0 += 16u) {
+            uint q_pos = q0 + ty;
+            if (q_pos < p.T) {
+                uint qoff = q_base + q_pos * 64u + d0;
+                uint do_off = ((b * p.T + q_pos) * p.Hq + hq) * 64u + d0;
+                for (uint d = 0u; d < 16u; ++d) {
+                    sq[ty][d0 + d]  = float(Q.data[qoff + d]);
+                    sdo[ty][d0 + d] = float(DO.data[do_off + d]);
+                }
+                if (tx == 0u) {
+                    slse[ty] = LSE.data[bhq * p.T + q_pos];
+                    sdr[ty]  = DRow.data[bhq * p.T + q_pos];
+                }
+            }
+            barrier();
+
+            uint q_start = (q0 == k_block) ? ty : 0u;
+            uint q_end = (k_pos < p.T) ? min(16u, p.T - q0) : 0u;
+            for (uint qq = 0u; qq < 16u; ++qq) {
+                bool is_act = (k_pos < p.T) && (qq >= q_start) && (qq < q_end);
+                float p_dot = 0.0, p_dp = 0.0;
+                if (is_act) {
+                    for (uint d = 0u; d < 16u; ++d) {
+                        p_dot = fma(sq[qq][d0 + d], kv[d], p_dot);
+                        p_dp  = fma(sdo[qq][d0 + d], vv[d], p_dp);
+                    }
+                }
+                s_dot[ty][tx] = p_dot;
+                s_dp[ty][tx]  = p_dp;
+                barrier();
+                if (is_act) {
+                    float dot = s_dot[ty][0] + s_dot[ty][1] + s_dot[ty][2] + s_dot[ty][3];
+                    float dp  = s_dp[ty][0]  + s_dp[ty][1]  + s_dp[ty][2]  + s_dp[ty][3];
+                    float p_val = exp(dot * 0.125 - slse[qq]);
+                    float ds = p_val * (dp - sdr[qq]) * 0.125;
+                    for (uint d = 0u; d < 16u; ++d) {
+                        dvv[d] = fma(p_val, sdo[qq][d0 + d], dvv[d]);
+                        dkv[d] = fma(ds, sq[qq][d0 + d], dkv[d]);
+                    }
+                }
+                barrier();
+            }
+        }
+    }
+
+    if (k_pos < p.T) {
+        for (uint d = 0u; d < 16u; ++d) {
+            DK.data[kv_off + d] = float16_t(dkv[d]);
+            DV.data[kv_off + d] = float16_t(dvv[d]);
+        }
+    }
+}

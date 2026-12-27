@@ -1,0 +1,99 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Lock-free STP Prep Backward: writes per-WG [nwg, H] partial grads (ZERO atomics!)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint M, H, K;
+    float inv_scale;
+} p;
+
+layout(std430, binding = 0)  readonly buffer BufQR  { float16_t data[]; } QR;
+layout(std430, binding = 1)  readonly buffer BufKR  { float16_t data[]; } KR;
+layout(std430, binding = 2)  readonly buffer BufVR  { float16_t data[]; } VR;
+layout(std430, binding = 3)  readonly buffer BufDR  { float16_t data[]; } DR;
+layout(std430, binding = 4)  readonly buffer BufDB  { float data[]; } DB;
+layout(std430, binding = 5)  readonly buffer BufDL  { float data[]; } DL;
+layout(std430, binding = 6)  readonly buffer BufDQN { float16_t data[]; } DQN;
+layout(std430, binding = 7)  readonly buffer BufDKN { float16_t data[]; } DKN;
+layout(std430, binding = 8)  readonly buffer BufDVE { float16_t data[]; } DVE;
+layout(std430, binding = 9)  writeonly buffer BufDQR { float16_t data[]; } DQR;
+layout(std430, binding = 10) writeonly buffer BufDKR { float16_t data[]; } DKR;
+layout(std430, binding = 11) writeonly buffer BufDVR { float16_t data[]; } DVR;
+layout(std430, binding = 12) writeonly buffer BufDDR { float16_t data[]; } DDR;
+layout(std430, binding = 13) writeonly buffer BufPDDB { float data[]; } PDDB; // [nwg, H]
+layout(std430, binding = 14) writeonly buffer BufPDDL { float data[]; } PDDL; // [nwg, H]
+
+shared float sh_ddb[16][16];
+shared float sh_ddl[16][16];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+    uint row_wg = lid >> 4;
+    uint hd_wg  = lid & 15u;
+    float ddr_val = 0.0, ddl_val = 0.0;
+
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid < p.M * p.H) {
+        uint m = gid / p.H;
+        uint h = gid - m * p.H;
+        uint base = gid * p.K;
+
+        float qsq = 0.0, ksq = 0.0, qdot = 0.0, kdot = 0.0;
+        for (uint k = 0u; k < p.K; ++k) {
+            float qv = float(QR.data[base + k]);
+            float kv = float(KR.data[base + k]);
+            float dqv = float(DQN.data[base + k]);
+            float dkv = float(DKN.data[base + k]);
+            qsq += qv * qv; ksq += kv * kv;
+            qdot += qv * dqv; kdot += kv * dkv;
+        }
+        float qnorm = sqrt(qsq), knorm = sqrt(ksq);
+        float inv_q = 1.0 / max(qnorm, 1e-5);
+        float inv_k = 1.0 / max(knorm, 1e-5);
+        float qc = (qnorm > 1e-5) ? (qdot * inv_q * inv_q * inv_q) : 0.0;
+        float kc = (knorm > 1e-5) ? (kdot * inv_k * inv_k * inv_k) : 0.0;
+
+        float dr = float(DR.data[m * p.H + h]) + DB.data[h];
+        float g = 1.0 / (1.0 + exp(-dr));
+        float sd = 1.0 / (1.0 + exp(-DL.data[h]));
+        float a = 0.72 + 0.265 * sd;
+        float oma = max(1.0 - a, 1e-4);
+        float v_scale = sqrt(oma);
+        float scale_v = g * v_scale;
+
+        float dg = 0.0, dv_scale = 0.0;
+        for (uint k = 0u; k < p.K; ++k) {
+            float qv = float(QR.data[base + k]);
+            float kv = float(KR.data[base + k]);
+            float vv = float(VR.data[base + k]);
+            float dqv = float(DQN.data[base + k]);
+            float dkv = float(DKN.data[base + k]);
+            float dve = float(DVE.data[base + k]);
+
+            DQR.data[base + k] = float16_t(dqv * inv_q - qv * qc);
+            DKR.data[base + k] = float16_t(dkv * inv_k - kv * kc);
+            DVR.data[base + k] = float16_t(dve * scale_v);
+            dg += dve * vv * v_scale;
+            dv_scale += dve * vv * g;
+        }
+        ddr_val = dg * g * (1.0 - g);
+        DDR.data[m * p.H + h] = float16_t(ddr_val);
+        float da_vscale = (1.0 - a > 1e-4) ? (dv_scale * (-0.5 / v_scale)) : 0.0;
+        ddl_val = da_vscale * 0.265 * sd * (1.0 - sd);
+    }
+
+    sh_ddb[row_wg][hd_wg] = ddr_val;
+    sh_ddl[row_wg][hd_wg] = ddl_val;
+    barrier();
+
+    if (lid < p.H) {
+        float sb = 0.0, sl = 0.0;
+        for (uint r = 0u; r < 16u; ++r) { sb += sh_ddb[r][lid]; sl += sh_ddl[r][lid]; }
+        PDDB.data[wg * p.H + lid] = sb * p.inv_scale;
+        PDDL.data[wg * p.H + lid] = sl * p.inv_scale;
+    }
+}

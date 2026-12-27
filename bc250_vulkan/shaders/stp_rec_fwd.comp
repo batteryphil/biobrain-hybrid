@@ -1,0 +1,53 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// STP Associative Recurrence Forward:
+//   S_t = a[h] * S_{t-1} + k_t (outer) v_t
+//   y_t = q_t^T @ S_t
+// Layout: QN, KN, VE, Y are [B, T, H, K] (K = 32 fixed!).
+// Launch (B * H) workgroups of 32 threads: thread j owns column j of 32x32 matrix S!
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint B, T, H; } p;
+
+layout(std430, binding = 0) readonly buffer BufQN { float16_t data[]; } QN;
+layout(std430, binding = 1) readonly buffer BufKN { float16_t data[]; } KN;
+layout(std430, binding = 2) readonly buffer BufVE { float16_t data[]; } VE;
+layout(std430, binding = 3) readonly buffer BufDL { float data[]; } DL;
+layout(std430, binding = 4) writeonly buffer BufY { float16_t data[]; } Y;
+
+shared float sq[32];
+shared float sk[32];
+
+void main() {
+    uint bh = gl_WorkGroupID.x;
+    uint b = bh / p.H;
+    uint h = bh - b * p.H;
+    uint j = gl_LocalInvocationID.x; // 0..31
+
+    float sd = 1.0 / (1.0 + exp(-DL.data[h]));
+    float a = 0.72 + 0.265 * sd;
+
+    float s[32];
+    for (int i = 0; i < 32; ++i) s[i] = 0.0;
+
+    uint stride_t = p.H * 32u;
+    uint base_bh = b * p.T * stride_t + h * 32u;
+
+    for (uint t = 0u; t < p.T; ++t) {
+        uint off = base_bh + t * stride_t + j;
+        sq[j] = float(QN.data[off]);
+        sk[j] = float(KN.data[off]);
+        float vj = float(VE.data[off]);
+        barrier();
+
+        float yj = 0.0;
+        for (int i = 0; i < 32; ++i) {
+            s[i] = fma(a, s[i], sk[i] * vj);
+            yj = fma(sq[i], s[i], yj);
+        }
+        Y.data[off] = float16_t(yj);
+        barrier();
+    }
+}

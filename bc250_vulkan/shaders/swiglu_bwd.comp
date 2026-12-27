@@ -1,0 +1,26 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// SwiGLU Backward: given G, U, DY -> DG, DU
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint n_elems; } p;
+layout(std430, binding = 0) readonly buffer BufG  { float16_t data[]; } G;
+layout(std430, binding = 1) readonly buffer BufU  { float16_t data[]; } U;
+layout(std430, binding = 2) readonly buffer BufDY { float16_t data[]; } DY;
+layout(std430, binding = 3) writeonly buffer BufDG { float16_t data[]; } DG;
+layout(std430, binding = 4) writeonly buffer BufDU { float16_t data[]; } DU;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n_elems) return;
+    float g = float(G.data[i]);
+    float u = float(U.data[i]);
+    float dy = float(DY.data[i]);
+    float sig = 1.0 / (1.0 + exp(-g));
+    float silu = g * sig;
+    float dsilu = sig * (1.0 + g * (1.0 - sig));
+    DG.data[i] = float16_t(dy * u * dsilu);
+    DU.data[i] = float16_t(dy * silu);
+}

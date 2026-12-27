@@ -1,0 +1,44 @@
+#version 450
+
+// Universal lock-free row-sum accumulator:
+//   mode == 0: Out[j] += sum_{r=0..R-1} Partial[r * N + j] * scale  (1 thread per j in 0..N-1)
+//   mode == 1: Out[out_idx] = (accum ? Out[out_idx] : 0) + sum_{r=0..R-1} Partial[r] * scale (1 WG of 256 threads for scalar sum!)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint R, N, mode, out_idx;
+    uint accum;
+    float scale;
+} p;
+
+layout(std430, binding = 0) readonly buffer BufP { float data[]; } P;
+layout(std430, binding = 1) buffer BufO          { float data[]; } O;
+
+shared float ssum[256];
+
+void main() {
+    if (p.mode == 0u) {
+        uint j = gl_GlobalInvocationID.x;
+        if (j >= p.N) return;
+        float acc = 0.0;
+        for (uint r = 0u; r < p.R; ++r) acc += P.data[r * p.N + j];
+        float v = acc * p.scale;
+        if (p.accum != 0u) O.data[j] += v;
+        else               O.data[j] = v;
+    } else {
+        uint lid = gl_LocalInvocationID.x;
+        float acc = 0.0;
+        for (uint r = lid; r < p.R; r += 256u) acc += P.data[r];
+        ssum[lid] = acc;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (lid < s) ssum[lid] += ssum[lid + s];
+            barrier();
+        }
+        if (lid == 0u) {
+            float v = ssum[0] * p.scale;
+            if (p.accum != 0u) O.data[p.out_idx] += v;
+            else               O.data[p.out_idx] = v;
+        }
+    }
+}

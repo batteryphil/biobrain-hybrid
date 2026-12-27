@@ -1,0 +1,167 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Lock-free BlockAttnRes Backward: writes [nwg, D] partial DQ/DNW and [nwg, 2] partial DScalars (ZERO atomics!)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint M, D, K;
+    float eps;
+    float inv_scale;
+} p;
+
+layout(std430, binding = 0)  readonly buffer BufBS   { float16_t data[]; } BS;
+layout(std430, binding = 1)  readonly buffer BufCur  { float16_t data[]; } Cur;
+layout(std430, binding = 2)  readonly buffer BufDY   { float16_t data[]; } DY;
+layout(std430, binding = 3)  readonly buffer BufQ    { float data[]; } Query;
+layout(std430, binding = 4)  readonly buffer BufNW   { float data[]; } NormW;
+layout(std430, binding = 5)  readonly buffer BufSc   { float data[]; } Scalars;
+layout(std430, binding = 6)  writeonly buffer BufDCur { float16_t data[]; } DCur;
+layout(std430, binding = 7)  buffer BufDBS            { float16_t data[]; } DBS;
+layout(std430, binding = 8)  writeonly buffer BufPDQ  { float data[]; } PDQ;   // [nwg, D]
+layout(std430, binding = 9)  writeonly buffer BufPDNW { float data[]; } PDNW;  // [nwg, D]
+layout(std430, binding = 10) writeonly buffer BufPDSc { float data[]; } PDSc;  // [nwg, 2]
+
+shared float ssum1[256];
+shared float ssum2[256];
+shared float s_invrms[8];
+shared float s_attn[8];
+shared float s_dattn[8];
+shared float s_ddot[8];
+shared float s_dq[1024];
+shared float s_dnw[1024];
+shared float s_dlb;
+shared float s_dmg;
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+    uint nwg = gl_NumWorkGroups.x;
+    uint md = p.M * p.D;
+    float inv_D = 1.0 / float(p.D);
+    float inv_sqrtD = inversesqrt(float(p.D));
+    float g = 1.0 / (1.0 + exp(-Scalars.data[1]));
+    float om_g = 1.0 - g;
+
+    for (uint j = lid; j < p.D; j += 256u) { s_dq[j] = 0.0; s_dnw[j] = 0.0; }
+    if (lid == 0u) { s_dlb = 0.0; s_dmg = 0.0; }
+    barrier();
+
+    for (uint m = wg; m < p.M; m += nwg) {
+        uint base_m = m * p.D;
+        float dots[8];
+        for (uint k = 0u; k < p.K; ++k) {
+            float sq = 0.0, dq = 0.0;
+            for (uint j = lid; j < p.D; j += 256u) {
+                float xv = (k + 1u == p.K) ? float(Cur.data[base_m + j]) : float(BS.data[k * md + base_m + j]);
+                sq += xv * xv;
+                dq += xv * (Query.data[j] * NormW.data[j]);
+            }
+            ssum1[lid] = sq; ssum2[lid] = dq;
+            barrier();
+            for (uint s = 128u; s > 0u; s >>= 1u) {
+                if (lid < s) { ssum1[lid] += ssum1[lid + s]; ssum2[lid] += ssum2[lid + s]; }
+                barrier();
+            }
+            float ir = inversesqrt(ssum1[0] * inv_D + p.eps);
+            if (lid == 0u) s_invrms[k] = ir;
+            dots[k] = ssum2[0] * ir * inv_sqrtD + ((k + 1u == p.K) ? Scalars.data[0] : 0.0);
+        }
+        if (lid == 0u) {
+            float dm = dots[0];
+            for (uint k = 1u; k < p.K; ++k) dm = max(dm, dots[k]);
+            float ds = 0.0;
+            for (uint k = 0u; k < p.K; ++k) { s_attn[k] = exp(dots[k] - dm); ds += s_attn[k]; }
+            float inv_ds = 1.0 / max(ds, 1e-30);
+            for (uint k = 0u; k < p.K; ++k) s_attn[k] *= inv_ds;
+        }
+        barrier();
+
+        for (uint k = 0u; k < p.K; ++k) {
+            float da = 0.0;
+            for (uint j = lid; j < p.D; j += 256u) {
+                float xv = (k + 1u == p.K) ? float(Cur.data[base_m + j]) : float(BS.data[k * md + base_m + j]);
+                da += float(DY.data[base_m + j]) * g * xv;
+            }
+            ssum1[lid] = da;
+            barrier();
+            for (uint s = 128u; s > 0u; s >>= 1u) {
+                if (lid < s) ssum1[lid] += ssum1[lid + s];
+                barrier();
+            }
+            if (lid == 0u) s_dattn[k] = ssum1[0];
+            barrier();
+        }
+        float dg_part = 0.0;
+        for (uint j = lid; j < p.D; j += 256u) {
+            float mixed = 0.0;
+            for (uint k = 0u; k < p.K; ++k) {
+                float xv = (k + 1u == p.K) ? float(Cur.data[base_m + j]) : float(BS.data[k * md + base_m + j]);
+                mixed = fma(s_attn[k], xv, mixed);
+            }
+            dg_part += float(DY.data[base_m + j]) * (mixed - float(Cur.data[base_m + j]));
+        }
+        ssum1[lid] = dg_part;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (lid < s) ssum1[lid] += ssum1[lid + s];
+            barrier();
+        }
+        if (lid == 0u) {
+            s_dmg += ssum1[0] * g * (1.0 - g);
+            float sum_ad = 0.0;
+            for (uint k = 0u; k < p.K; ++k) sum_ad += s_attn[k] * s_dattn[k];
+            for (uint k = 0u; k < p.K; ++k) s_ddot[k] = s_attn[k] * (s_dattn[k] - sum_ad);
+            s_dlb += s_ddot[p.K - 1u];
+        }
+        barrier();
+
+        for (uint k = 0u; k < p.K; ++k) {
+            float ir = s_invrms[k];
+            float dd = s_ddot[k];
+            float dxq = 0.0;
+            for (uint j = lid; j < p.D; j += 256u) {
+                float xv = (k + 1u == p.K) ? float(Cur.data[base_m + j]) : float(BS.data[k * md + base_m + j]);
+                float qj = Query.data[j] * NormW.data[j] * inv_sqrtD;
+                dxq += (dd * qj) * xv;
+            }
+            ssum1[lid] = dxq;
+            barrier();
+            for (uint s = 128u; s > 0u; s >>= 1u) {
+                if (lid < s) ssum1[lid] += ssum1[lid + s];
+                barrier();
+            }
+            float c_k = ssum1[0] * inv_D * ir * ir;
+
+            for (uint j = lid; j < p.D; j += 256u) {
+                float xv = (k + 1u == p.K) ? float(Cur.data[base_m + j]) : float(BS.data[k * md + base_m + j]);
+                float dyj = float(DY.data[base_m + j]);
+                float qj = Query.data[j] * NormW.data[j] * inv_sqrtD;
+                float d_sn = dd * qj;
+                float d_xk = dyj * g * s_attn[k] + (d_sn - xv * c_k) * ir;
+
+                float d_qeff = dd * (xv * ir) * inv_sqrtD;
+                s_dq[j]  += d_qeff * NormW.data[j];
+                s_dnw[j] += d_qeff * Query.data[j];
+
+                if (k + 1u == p.K) {
+                    DCur.data[base_m + j] = float16_t(d_xk + dyj * om_g);
+                } else {
+                    uint idx_b = k * md + base_m + j;
+                    DBS.data[idx_b] = float16_t(float(DBS.data[idx_b]) + d_xk);
+                }
+            }
+            barrier();
+        }
+    }
+
+    for (uint j = lid; j < p.D; j += 256u) {
+        PDQ.data[wg * p.D + j]  = s_dq[j] * p.inv_scale;
+        PDNW.data[wg * p.D + j] = s_dnw[j] * p.inv_scale;
+    }
+    if (lid == 0u) {
+        PDSc.data[wg * 2u + 0u] = s_dlb * p.inv_scale;
+        PDSc.data[wg * 2u + 1u] = s_dmg * p.inv_scale;
+    }
+}

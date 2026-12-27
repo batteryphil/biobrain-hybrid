@@ -1,0 +1,87 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Fast 128x128 FP16-IO / FP32-accum GEMM NN: C[M, N] = (accum ? C : 0) + A[M, K] @ B[K, N]
+// Requirement: M % 128 == 0, N % 128 == 0, K % 32 == 0
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint M, N, K, accum;
+} p;
+
+layout(std430, binding = 0) readonly buffer BufA { f16vec4 data[]; } A;
+layout(std430, binding = 1) readonly buffer BufB { f16vec4 data[]; } B;
+layout(std430, binding = 2) buffer BufC { f16vec4 data[]; } C;
+
+shared f16vec4 As[128][9];
+shared f16vec4 Bs[32][33];
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+    uint bm = gl_WorkGroupID.y * 128u;
+    uint bn = gl_WorkGroupID.x * 128u;
+
+    vec4 c0[8];
+    vec4 c1[8];
+    for (int i = 0; i < 8; ++i) { c0[i] = vec4(0.0); c1[i] = vec4(0.0); }
+
+    uint K4 = p.K >> 2;
+    uint N4 = p.N >> 2;
+
+    for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
+        for (uint u = 0u; u < 4u; ++u) {
+            uint idx = tid + u * 256u;
+            uint r = idx >> 3;
+            uint c = idx & 7u;
+            As[r][c] = A.data[(bm + r) * K4 + (k0 >> 2) + c];
+        }
+        for (uint u = 0u; u < 4u; ++u) {
+            uint idx = tid + u * 256u;
+            uint r = idx >> 5;
+            uint c = idx & 31u;
+            Bs[r][c] = B.data[(k0 + r) * N4 + (bn >> 2) + c];
+        }
+        barrier();
+
+        uint row0 = ty * 8u;
+        uint colA = tx;
+        uint colB = tx + 16u;
+
+        for (uint kk = 0u; kk < 8u; ++kk) {
+            uint kr = kk * 4u;
+            vec4 b0a = vec4(Bs[kr + 0u][colA]), b0b = vec4(Bs[kr + 0u][colB]);
+            vec4 b1a = vec4(Bs[kr + 1u][colA]), b1b = vec4(Bs[kr + 1u][colB]);
+            vec4 b2a = vec4(Bs[kr + 2u][colA]), b2b = vec4(Bs[kr + 2u][colB]);
+            vec4 b3a = vec4(Bs[kr + 3u][colA]), b3b = vec4(Bs[kr + 3u][colB]);
+
+            for (int r = 0; r < 8; ++r) {
+                vec4 av = vec4(As[row0 + uint(r)][kk]);
+                c0[r] = fma(vec4(av.x), b0a, c0[r]); c1[r] = fma(vec4(av.x), b0b, c1[r]);
+                c0[r] = fma(vec4(av.y), b1a, c0[r]); c1[r] = fma(vec4(av.y), b1b, c1[r]);
+                c0[r] = fma(vec4(av.z), b2a, c0[r]); c1[r] = fma(vec4(av.z), b2b, c1[r]);
+                c0[r] = fma(vec4(av.w), b3a, c0[r]); c1[r] = fma(vec4(av.w), b3b, c1[r]);
+            }
+        }
+        barrier();
+    }
+
+    uint out_r0 = bm + ty * 8u;
+    uint out_cA = (bn >> 2) + tx;
+    uint out_cB = out_cA + 16u;
+    if (p.accum != 0u) {
+        for (int r = 0; r < 8; ++r) {
+            uint rr = (out_r0 + uint(r)) * N4;
+            C.data[rr + out_cA] = f16vec4(vec4(C.data[rr + out_cA]) + c0[r]);
+            C.data[rr + out_cB] = f16vec4(vec4(C.data[rr + out_cB]) + c1[r]);
+        }
+    } else {
+        for (int r = 0; r < 8; ++r) {
+            uint rr = (out_r0 + uint(r)) * N4;
+            C.data[rr + out_cA] = f16vec4(c0[r]);
+            C.data[rr + out_cB] = f16vec4(c1[r]);
+        }
+    }
+}

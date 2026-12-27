@@ -1,0 +1,79 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// BlockAttnRes Forward: mixes prev_blocks BS[0..K-2] + Cur (index K-1), K <= 6!
+// Writes Out [M, D] and saves Out into BS[K-1] (or separate copy).
+// Launch: gx = M (1 WG of 256 threads per token!)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint M, D, K; // K = prev_count + 1 (2..6)
+    float eps;
+} p;
+
+layout(std430, binding = 0) readonly buffer BufBS  { float16_t data[]; } BS;  // [6, M, D]
+layout(std430, binding = 1) readonly buffer BufCur { float16_t data[]; } Cur; // [M, D]
+layout(std430, binding = 2) readonly buffer BufQ   { float data[]; } Query;   // [D]
+layout(std430, binding = 3) readonly buffer BufNW  { float data[]; } NormW;   // [D]
+layout(std430, binding = 4) readonly buffer BufSc  { float data[]; } Scalars; // [0]=latest_bias, [1]=mix_gate
+layout(std430, binding = 5) writeonly buffer BufOut { float16_t data[]; } Out;
+
+shared float ssum1[256];
+shared float ssum2[256];
+shared float s_attn[8];
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    if (m >= p.M) return;
+    uint lid = gl_LocalInvocationID.x;
+    uint md = p.M * p.D;
+    uint base_m = m * p.D;
+    float inv_D = 1.0 / float(p.D);
+    float inv_sqrtD = inversesqrt(float(p.D));
+
+    float dots[8];
+    for (uint k = 0u; k < p.K; ++k) {
+        float sq = 0.0;
+        float dq = 0.0;
+        for (uint j = lid; j < p.D; j += 256u) {
+            float xv = (k + 1u == p.K) ? float(Cur.data[base_m + j]) : float(BS.data[k * md + base_m + j]);
+            sq += xv * xv;
+            dq += xv * (Query.data[j] * NormW.data[j]);
+        }
+        ssum1[lid] = sq;
+        ssum2[lid] = dq;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (lid < s) {
+                ssum1[lid] += ssum1[lid + s];
+                ssum2[lid] += ssum2[lid + s];
+            }
+            barrier();
+        }
+        float inv_rms = inversesqrt(ssum1[0] * inv_D + p.eps);
+        dots[k] = ssum2[0] * inv_rms * inv_sqrtD + ((k + 1u == p.K) ? Scalars.data[0] : 0.0);
+    }
+
+    if (lid == 0u) {
+        float dm = dots[0];
+        for (uint k = 1u; k < p.K; ++k) dm = max(dm, dots[k]);
+        float ds = 0.0;
+        for (uint k = 0u; k < p.K; ++k) { s_attn[k] = exp(dots[k] - dm); ds += s_attn[k]; }
+        float inv_ds = 1.0 / max(ds, 1e-30);
+        for (uint k = 0u; k < p.K; ++k) s_attn[k] *= inv_ds;
+    }
+    barrier();
+
+    float g = 1.0 / (1.0 + exp(-Scalars.data[1]));
+    float om_g = 1.0 - g;
+    for (uint j = lid; j < p.D; j += 256u) {
+        float mixed = 0.0;
+        for (uint k = 0u; k < p.K; ++k) {
+            float xv = (k + 1u == p.K) ? float(Cur.data[base_m + j]) : float(BS.data[k * md + base_m + j]);
+            mixed = fma(s_attn[k], xv, mixed);
+        }
+        float cv = float(Cur.data[base_m + j]);
+        Out.data[base_m + j] = float16_t(cv * om_g + mixed * g);
+    }
+}

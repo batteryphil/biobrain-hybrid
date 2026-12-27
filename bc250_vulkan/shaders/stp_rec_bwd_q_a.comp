@@ -1,0 +1,74 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Lock-free STP Recurrence Backward Pass 1: writes [B, H] partial dDL (ZERO atomics!)
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint B, T, H;
+    float inv_scale;
+} p;
+
+layout(std430, binding = 0) readonly buffer BufQN  { float16_t data[]; } QN;
+layout(std430, binding = 1) readonly buffer BufKN  { float16_t data[]; } KN;
+layout(std430, binding = 2) readonly buffer BufVE  { float16_t data[]; } VE;
+layout(std430, binding = 3) readonly buffer BufDY  { float16_t data[]; } DY;
+layout(std430, binding = 4) readonly buffer BufDL  { float data[]; } DL;
+layout(std430, binding = 5) writeonly buffer BufDQ { float16_t data[]; } DQ;
+layout(std430, binding = 6) writeonly buffer BufPDDL { float data[]; } PDDL; // [B, H]
+
+shared float sv[32];
+shared float sdy[32];
+shared float sda[32];
+
+void main() {
+    uint bh = gl_WorkGroupID.x;
+    uint b = bh / p.H;
+    uint h = bh - b * p.H;
+    uint i = gl_LocalInvocationID.x;
+
+    float sd = 1.0 / (1.0 + exp(-DL.data[h]));
+    float a = 0.72 + 0.265 * sd;
+
+    float s[32];
+    float ds[32];
+    for (int j = 0; j < 32; ++j) { s[j] = 0.0; ds[j] = 0.0; }
+
+    float da_acc = 0.0;
+    uint stride_t = p.H * 32u;
+    uint base_bh = b * p.T * stride_t + h * 32u;
+
+    for (uint t = 0u; t < p.T; ++t) {
+        uint off = base_bh + t * stride_t + i;
+        sv[i] = float(VE.data[off]);
+        sdy[i] = float(DY.data[off]);
+        float qi = float(QN.data[off]);
+        float ki = float(KN.data[off]);
+        barrier();
+
+        float dqi = 0.0, dy_ds = 0.0;
+        for (int j = 0; j < 32; ++j) {
+            float s_prev = s[j];
+            float s_new = fma(a, s_prev, ki * sv[j]);
+            float ds_new = fma(a, ds[j], s_prev);
+            s[j] = s_new;
+            ds[j] = ds_new;
+            dqi = fma(s_new, sdy[j], dqi);
+            dy_ds = fma(ds_new, sdy[j], dy_ds);
+        }
+        DQ.data[off] = float16_t(dqi);
+        da_acc = fma(qi, dy_ds, da_acc);
+        barrier();
+    }
+
+    sda[i] = da_acc;
+    barrier();
+    for (uint st = 16u; st > 0u; st >>= 1u) {
+        if (i < st) sda[i] += sda[i + st];
+        barrier();
+    }
+    if (i == 0u) {
+        PDDL.data[b * p.H + h] = sda[0] * 0.265 * sd * (1.0 - sd) * p.inv_scale;
+    }
+}

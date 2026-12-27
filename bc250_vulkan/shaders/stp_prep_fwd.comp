@@ -1,0 +1,55 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// STP Prep Forward:
+//   q_norm = F.normalize(q_raw, dim=-1, eps=1e-5)
+//   k_norm = F.normalize(k_raw, dim=-1, eps=1e-5)
+//   g = sigmoid(depl_raw + depl_bias[h])
+//   a = 0.72 + 0.265 * sigmoid(decay_logit[h])
+//   v_eff = v_raw * g * sqrt(max(1 - a, 1e-4))
+// 1 thread per (m, h) where m in 0..(B*T-1), h in 0..H-1 (K=32 loop in registers!)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint M, H, K; } p; // M = B*T, H = 16, K = 32
+
+layout(std430, binding = 0) readonly buffer BufQR { float16_t data[]; } QR;
+layout(std430, binding = 1) readonly buffer BufKR { float16_t data[]; } KR;
+layout(std430, binding = 2) readonly buffer BufVR { float16_t data[]; } VR;
+layout(std430, binding = 3) readonly buffer BufDR { float16_t data[]; } DR;   // [M, H]
+layout(std430, binding = 4) readonly buffer BufDB { float data[]; } DB;       // [H] depl_bias
+layout(std430, binding = 5) readonly buffer BufDL { float data[]; } DL;       // [H] decay_logit
+layout(std430, binding = 6) writeonly buffer BufQN { float16_t data[]; } QN;
+layout(std430, binding = 7) writeonly buffer BufKN { float16_t data[]; } KN;
+layout(std430, binding = 8) writeonly buffer BufVE { float16_t data[]; } VE;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= p.M * p.H) return;
+    uint m = gid / p.H;
+    uint h = gid - m * p.H;
+    uint base = gid * p.K;
+
+    float qsq = 0.0, ksq = 0.0;
+    for (uint k = 0u; k < p.K; ++k) {
+        float qv = float(QR.data[base + k]);
+        float kv = float(KR.data[base + k]);
+        qsq += qv * qv;
+        ksq += kv * kv;
+    }
+    float inv_q = 1.0 / max(sqrt(qsq), 1e-5);
+    float inv_k = 1.0 / max(sqrt(ksq), 1e-5);
+
+    float dr = float(DR.data[m * p.H + h]) + DB.data[h];
+    float g = 1.0 / (1.0 + exp(-dr));
+    float sd = 1.0 / (1.0 + exp(-DL.data[h]));
+    float a = 0.72 + 0.265 * sd;
+    float v_scale = sqrt(max(1.0 - a, 1e-4));
+    float scale_v = g * v_scale;
+
+    for (uint k = 0u; k < p.K; ++k) {
+        QN.data[base + k] = float16_t(float(QR.data[base + k]) * inv_q);
+        KN.data[base + k] = float16_t(float(KR.data[base + k]) * inv_k);
+        VE.data[base + k] = float16_t(float(VR.data[base + k]) * scale_v);
+    }
+}

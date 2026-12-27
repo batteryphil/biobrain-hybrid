@@ -1,0 +1,87 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Zero-spill RDNA2 Wave64 CA3 Causal GQA FlashAttention-2 Forward (Hd = 64, scale = 0.125):
+//   Workgroup (4, 16) = 64 threads (1 exact wave64!):
+//     ty = 0..15 -> 16 query rows per workgroup
+//     tx = 0..3  -> 16 dims per thread (4 * 16 = 64) -> ONLY 32 floats in VGPRs, ZERO spill!
+// Launch: gx = ceil(T/16), gy = B * Hq
+layout(local_size_x = 4, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint B, T, Hq, Hkv; } p;
+
+layout(std430, binding = 0) readonly buffer BufQ   { float16_t data[]; } Q;
+layout(std430, binding = 1) readonly buffer BufK   { float16_t data[]; } K;
+layout(std430, binding = 2) readonly buffer BufV   { float16_t data[]; } V;
+layout(std430, binding = 3) writeonly buffer BufO  { float16_t data[]; } O;
+layout(std430, binding = 4) writeonly buffer BufLSE { float data[]; } LSE;
+
+shared float sk[16][65];
+shared float sv[16][65];
+shared float s_dot[16][4];
+
+void main() {
+    uint bh = gl_WorkGroupID.y;
+    uint b = bh / p.Hq;
+    uint hq = bh - b * p.Hq;
+    uint hkv = hq / (p.Hq / p.Hkv);
+
+    uint tx = gl_LocalInvocationID.x; // 0..3 -> d0 = tx * 16
+    uint ty = gl_LocalInvocationID.y; // 0..15 -> query row
+    uint d0 = tx * 16u;
+    uint q_block = gl_WorkGroupID.x * 16u;
+    uint q_pos = q_block + ty;
+
+    float qv[16];
+    float ov[16];
+    uint q_off = (bh * p.T + q_pos) * 64u + d0;
+    for (uint d = 0u; d < 16u; ++d) {
+        qv[d] = (q_pos < p.T) ? float(Q.data[q_off + d]) : 0.0;
+        ov[d] = 0.0;
+    }
+
+    float m = -1e30;
+    float l = 0.0;
+    uint kv_base = (b * p.Hkv + hkv) * p.T * 64u;
+    uint max_k_block = min(p.T, q_block + 16u);
+
+    for (uint k0 = 0u; k0 < max_k_block; k0 += 16u) {
+        uint k_pos = k0 + ty;
+        if (k_pos < p.T) {
+            uint koff = kv_base + k_pos * 64u + d0;
+            for (uint d = 0u; d < 16u; ++d) {
+                sk[ty][d0 + d] = float(K.data[koff + d]);
+                sv[ty][d0 + d] = float(V.data[koff + d]);
+            }
+        }
+        barrier();
+
+        uint k_end = (q_pos < p.T) ? min(16u, min(p.T - k0, q_pos - k0 + 1u)) : 0u;
+        for (uint kk = 0u; kk < 16u; ++kk) {
+            float part = 0.0;
+            if (kk < k_end) {
+                for (uint d = 0u; d < 16u; ++d) part = fma(qv[d], sk[kk][d0 + d], part);
+            }
+            s_dot[ty][tx] = part;
+            barrier();
+            if (kk < k_end) {
+                float sc = (s_dot[ty][0] + s_dot[ty][1] + s_dot[ty][2] + s_dot[ty][3]) * 0.125;
+                float m_new = max(m, sc);
+                float alpha = exp(m - m_new);
+                float p_val = exp(sc - m_new);
+                l = l * alpha + p_val;
+                for (uint d = 0u; d < 16u; ++d) ov[d] = fma(ov[d], alpha, p_val * sv[kk][d0 + d]);
+                m = m_new;
+            }
+            barrier();
+        }
+    }
+
+    if (q_pos < p.T) {
+        float inv_l = 1.0 / max(l, 1e-12);
+        uint out_off = ((b * p.T + q_pos) * p.Hq + hq) * 64u + d0;
+        for (uint d = 0u; d < 16u; ++d) O.data[out_off + d] = float16_t(ov[d] * inv_l);
+        if (tx == 0u) LSE.data[bh * p.T + q_pos] = m + log(max(l, 1e-12));
+    }
+}

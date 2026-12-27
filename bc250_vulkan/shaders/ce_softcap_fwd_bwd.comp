@@ -1,0 +1,83 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Fused Softcapped (30.0) Cross-Entropy Forward + In-Place Backward!
+//   raw = float(Logits[r, v])
+//   capped = tanh(raw / softcap) * softcap
+//   loss_r = -(capped[y_r] - logsumexp(capped))
+//   if do_bwd != 0: Logits[r, v] = f16((softmax[v] - (v==y_r ? 1 : 0)) * (1 - tanh^2(raw/softcap)) * grad_scale)
+// Launch: gx = C (chunk rows, 1 WG of 256 threads per row!)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint C, V, do_bwd;
+    float softcap;
+    float grad_scale; // LOSS_SCALE * pass_w / total_toks
+} p;
+
+layout(std430, binding = 0) buffer BufLogits { float16_t data[]; } Logits;
+layout(std430, binding = 1) readonly buffer BufY { uint data[]; } Y;
+layout(std430, binding = 2) buffer BufLoss { float data[]; } LossOut; // [C] per-row loss (summed cleanly!)
+
+shared float smax[256];
+shared float ssum[256];
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= p.C) return;
+    uint lid = gl_LocalInvocationID.x;
+    uint base = r * p.V;
+    uint target = Y.data[r];
+    float inv_sc = (p.softcap > 0.0) ? (1.0 / p.softcap) : 0.0;
+
+    // Pass 1: max
+    float lmax = -1e30;
+    for (uint v = lid; v < p.V; v += 256u) {
+        float x = float(Logits.data[base + v]);
+        float c = (p.softcap > 0.0) ? (tanh(x * inv_sc) * p.softcap) : x;
+        lmax = max(lmax, c);
+    }
+    smax[lid] = lmax;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) smax[lid] = max(smax[lid], smax[lid + s]);
+        barrier();
+    }
+    float rmax = smax[0];
+
+    // Pass 2: sum_exp
+    float lsum = 0.0;
+    for (uint v = lid; v < p.V; v += 256u) {
+        float x = float(Logits.data[base + v]);
+        float c = (p.softcap > 0.0) ? (tanh(x * inv_sc) * p.softcap) : x;
+        lsum += exp(c - rmax);
+    }
+    ssum[lid] = lsum;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) ssum[lid] += ssum[lid + s];
+        barrier();
+    }
+    float rsum = max(ssum[0], 1e-30);
+    float lse = rmax + log(rsum);
+
+    if (lid == 0u) {
+        float xt = float(Logits.data[base + target]);
+        float ct = (p.softcap > 0.0) ? (tanh(xt * inv_sc) * p.softcap) : xt;
+        LossOut.data[r] = lse - ct;
+    }
+
+    if (p.do_bwd != 0u) {
+        float inv_rsum = 1.0 / rsum;
+        for (uint v = lid; v < p.V; v += 256u) {
+            float x = float(Logits.data[base + v]);
+            float th = (p.softcap > 0.0) ? tanh(x * inv_sc) : 0.0;
+            float c = (p.softcap > 0.0) ? (th * p.softcap) : x;
+            float prob = exp(c - rmax) * inv_rsum;
+            float dl = prob - ((v == target) ? 1.0 : 0.0);
+            float dcap = (p.softcap > 0.0) ? (1.0 - th * th) : 1.0;
+            Logits.data[base + v] = float16_t(dl * dcap * p.grad_scale);
+        }
+    }
+}

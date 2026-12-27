@@ -1,0 +1,31 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Lock-free PRIMAL d_rms -> Stats[0] (float!)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint n_blocks; } p;
+layout(std430, binding = 0) readonly buffer BufD  { float16_t data[]; } D;
+layout(std430, binding = 1) buffer BufStats       { float data[]; } Stats;
+
+shared float sdata[256];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    float acc = 0.0;
+    for (uint i = lid; i < p.n_blocks; i += 256u) {
+        float dv = max(float(D.data[i]), 1e-6);
+        acc += dv * dv;
+    }
+    sdata[lid] = acc;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) sdata[lid] += sdata[lid + s];
+        barrier();
+    }
+    if (lid == 0u) {
+        Stats.data[0] = max(sqrt(sdata[0] / float(max(p.n_blocks, 1u))), 1e-6);
+        Stats.data[1] = 0.0;
+    }
+}

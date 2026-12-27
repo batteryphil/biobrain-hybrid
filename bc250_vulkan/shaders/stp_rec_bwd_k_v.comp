@@ -1,0 +1,76 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// STP Recurrence Backward Pass 2 (wave64 exact reverse sweep for dK and dV!):
+//   dS_t = a * dS_{t+1} + q_t (outer) dY_t
+//   dK_t[i] = sum_j dS_t[i, j] * v_t[j]   (threads 0..31 own row i of dS)
+//   dV_t[j] = sum_i dS_t[i, j] * k_t[i]   (threads 32..63 own col j of dS)
+// Launch (B * H) workgroups of 64 threads = 1 exact RDNA2 wave64!
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint B, T, H; } p;
+
+layout(std430, binding = 0) readonly buffer BufQN  { float16_t data[]; } QN;
+layout(std430, binding = 1) readonly buffer BufKN  { float16_t data[]; } KN;
+layout(std430, binding = 2) readonly buffer BufVE  { float16_t data[]; } VE;
+layout(std430, binding = 3) readonly buffer BufDY  { float16_t data[]; } DY;
+layout(std430, binding = 4) readonly buffer BufDL  { float data[]; } DL;
+layout(std430, binding = 5) writeonly buffer BufDK { float16_t data[]; } DK;
+layout(std430, binding = 6) writeonly buffer BufDV { float16_t data[]; } DV;
+
+shared float sq[32];
+shared float sk[32];
+shared float sv[32];
+shared float sdy[32];
+
+void main() {
+    uint bh = gl_WorkGroupID.x;
+    uint b = bh / p.H;
+    uint h = bh - b * p.H;
+    uint lid = gl_LocalInvocationID.x;
+    bool is_col = (lid >= 32u);
+    uint idx32 = lid & 31u;
+
+    float sd = 1.0 / (1.0 + exp(-DL.data[h]));
+    float a = 0.72 + 0.265 * sd;
+
+    float g[32];
+    for (int k = 0; k < 32; ++k) g[k] = 0.0;
+
+    uint stride_t = p.H * 32u;
+    uint base_bh = b * p.T * stride_t + h * 32u;
+
+    for (int t = int(p.T) - 1; t >= 0; --t) {
+        uint off = base_bh + uint(t) * stride_t + idx32;
+        if (!is_col) {
+            sq[idx32] = float(QN.data[off]);
+            sk[idx32] = float(KN.data[off]);
+        } else {
+            sv[idx32] = float(VE.data[off]);
+            sdy[idx32] = float(DY.data[off]);
+        }
+        barrier();
+
+        if (!is_col) {
+            // Thread i owns row i of dS -> computes dK[t, i]
+            float qi = sq[idx32];
+            float dki = 0.0;
+            for (int j = 0; j < 32; ++j) {
+                g[j] = fma(a, g[j], qi * sdy[j]);
+                dki = fma(g[j], sv[j], dki);
+            }
+            DK.data[off] = float16_t(dki);
+        } else {
+            // Thread j owns col j of dS -> computes dV[t, j]
+            float dyj = sdy[idx32];
+            float dvj = 0.0;
+            for (int i = 0; i < 32; ++i) {
+                g[i] = fma(a, g[i], sq[i] * dyj);
+                dvj = fma(g[i], sk[i], dvj);
+            }
+            DV.data[off] = float16_t(dvj);
+        }
+        barrier();
+    }
+}

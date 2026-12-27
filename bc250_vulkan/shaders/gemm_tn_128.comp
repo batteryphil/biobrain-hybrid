@@ -1,0 +1,89 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Fast 128x128 FP16-in / FP32-out GEMM TN: C[M, N] = (accum ? C : 0) + scale * A[K, M]^T @ B[K, N]
+// Used for all backward weight gradients dW[out_f, in_f] = dY[toks, out_f]^T @ X[toks, in_f]!
+// Requirement: M % 128 == 0, N % 128 == 0, K % 32 == 0
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint M, N, K, accum;
+    float scale;
+} p;
+
+layout(std430, binding = 0) readonly buffer BufA { f16vec4 data[]; } A; // [K, M]
+layout(std430, binding = 1) readonly buffer BufB { f16vec4 data[]; } B; // [K, N]
+layout(std430, binding = 2) buffer BufC { vec4 data[]; } C;            // [M, N] FP32!
+
+// Store transposed As[k=0..31][m4=0..31] and Bs[k=0..31][n4=0..31] -> coalesced loads!
+shared f16vec4 As[32][33];
+shared f16vec4 Bs[32][33];
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+    uint bm = gl_WorkGroupID.y * 128u;
+    uint bn = gl_WorkGroupID.x * 128u;
+
+    vec4 c0[8];
+    vec4 c1[8];
+    for (int i = 0; i < 8; ++i) { c0[i] = vec4(0.0); c1[i] = vec4(0.0); }
+
+    uint M4 = p.M >> 2;
+    uint N4 = p.N >> 2;
+
+    for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
+        for (uint u = 0u; u < 4u; ++u) {
+            uint idx = tid + u * 256u;
+            uint kr = idx >> 5;       // 0..31
+            uint mc = idx & 31u;      // 0..31 (f16vec4)
+            As[kr][mc] = A.data[(k0 + kr) * M4 + (bm >> 2) + mc];
+            Bs[kr][mc] = B.data[(k0 + kr) * N4 + (bn >> 2) + mc];
+        }
+        barrier();
+
+        // Each thread handles 2 f16vec4 rows of M (8 rows: ty*2 and ty*2+1) and 2 f16vec4 cols of N (tx and tx+16)
+        uint m4_0 = ty * 2u;
+        uint m4_1 = m4_0 + 1u;
+        uint n4_A = tx;
+        uint n4_B = tx + 16u;
+
+        for (uint kr = 0u; kr < 32u; ++kr) {
+            vec4 a0 = vec4(As[kr][m4_0]);
+            vec4 a1 = vec4(As[kr][m4_1]);
+            vec4 bA = vec4(Bs[kr][n4_A]);
+            vec4 bB = vec4(Bs[kr][n4_B]);
+
+            c0[0] = fma(vec4(a0.x), bA, c0[0]); c1[0] = fma(vec4(a0.x), bB, c1[0]);
+            c0[1] = fma(vec4(a0.y), bA, c0[1]); c1[1] = fma(vec4(a0.y), bB, c1[1]);
+            c0[2] = fma(vec4(a0.z), bA, c0[2]); c1[2] = fma(vec4(a0.z), bB, c1[2]);
+            c0[3] = fma(vec4(a0.w), bA, c0[3]); c1[3] = fma(vec4(a0.w), bB, c1[3]);
+
+            c0[4] = fma(vec4(a1.x), bA, c0[4]); c1[4] = fma(vec4(a1.x), bB, c1[4]);
+            c0[5] = fma(vec4(a1.y), bA, c0[5]); c1[5] = fma(vec4(a1.y), bB, c1[5]);
+            c0[6] = fma(vec4(a1.z), bA, c0[6]); c1[6] = fma(vec4(a1.z), bB, c1[6]);
+            c0[7] = fma(vec4(a1.w), bA, c0[7]); c1[7] = fma(vec4(a1.w), bB, c1[7]);
+        }
+        barrier();
+    }
+
+    uint out_r0 = bm + ty * 8u;
+    uint out_cA = (bn >> 2) + tx;
+    uint out_cB = out_cA + 16u;
+    float s = p.scale;
+    if (p.accum != 0u) {
+        for (int r = 0; r < 8; ++r) {
+            uint rr = (out_r0 + uint(r)) * N4;
+            C.data[rr + out_cA] += c0[r] * s;
+            C.data[rr + out_cB] += c1[r] * s;
+        }
+    } else {
+        for (int r = 0; r < 8; ++r) {
+            uint rr = (out_r0 + uint(r)) * N4;
+            C.data[rr + out_cA] = c0[r] * s;
+            C.data[rr + out_cB] = c1[r] * s;
+        }
+    }
+}

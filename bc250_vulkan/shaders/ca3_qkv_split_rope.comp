@@ -1,0 +1,57 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Split QKV [B, T, D + 2*kv_dim] into Q [B, Hq, T, Hd], K [B, Hkv, T, Hd], V [B, Hkv, T, Hd]
+// applying interleaved RoPE (theta=10000) to Q and K!
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint B, T, Hq, Hkv, Hd; // 4, 1024, 12, 4, 64
+} p;
+
+layout(std430, binding = 0) readonly buffer BufQKV { float16_t data[]; } QKV;
+layout(std430, binding = 1) writeonly buffer BufQ  { float16_t data[]; } Q;
+layout(std430, binding = 2) writeonly buffer BufK  { float16_t data[]; } K;
+layout(std430, binding = 3) writeonly buffer BufV  { float16_t data[]; } V;
+
+void main() {
+    // Each thread handles 1 pair (2*d, 2*d+1) of a token & head across (Hq + 2*Hkv) heads
+    uint half_hd = p.Hd >> 1;
+    uint tot_heads = p.Hq + 2u * p.Hkv;
+    uint gid = gl_GlobalInvocationID.x;
+    uint total = p.B * p.T * tot_heads * half_hd;
+    if (gid >= total) return;
+
+    uint d = gid % half_hd;
+    uint tmp = gid / half_hd;
+    uint h_all = tmp % tot_heads;
+    tmp /= tot_heads;
+    uint t = tmp % p.T;
+    uint b = tmp / p.T;
+
+    uint qkv_stride = tot_heads * p.Hd;
+    uint in_idx = (b * p.T + t) * qkv_stride + h_all * p.Hd + d * 2u;
+    float x1 = float(QKV.data[in_idx]);
+    float x2 = float(QKV.data[in_idx + 1u]);
+
+    if (h_all < p.Hq) {
+        float freq = float(t) * pow(10000.0, -float(2u * d) / float(p.Hd));
+        float c = cos(freq), s = sin(freq);
+        uint out_idx = ((b * p.Hq + h_all) * p.T + t) * p.Hd + d * 2u;
+        Q.data[out_idx]      = float16_t(x1 * c - x2 * s);
+        Q.data[out_idx + 1u] = float16_t(x1 * s + x2 * c);
+    } else if (h_all < p.Hq + p.Hkv) {
+        uint hk = h_all - p.Hq;
+        float freq = float(t) * pow(10000.0, -float(2u * d) / float(p.Hd));
+        float c = cos(freq), s = sin(freq);
+        uint out_idx = ((b * p.Hkv + hk) * p.T + t) * p.Hd + d * 2u;
+        K.data[out_idx]      = float16_t(x1 * c - x2 * s);
+        K.data[out_idx + 1u] = float16_t(x1 * s + x2 * c);
+    } else {
+        uint hv = h_all - p.Hq - p.Hkv;
+        uint out_idx = ((b * p.Hkv + hv) * p.T + t) * p.Hd + d * 2u;
+        V.data[out_idx]      = float16_t(x1);
+        V.data[out_idx + 1u] = float16_t(x2);
+    }
+}

@@ -1,0 +1,57 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Inverse RoPE on dQ, dK and merge dQ, dK, dV back into dQKV [B, T, D + 2*kv_dim]
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint B, T, Hq, Hkv, Hd;
+} p;
+
+layout(std430, binding = 0) readonly buffer BufDQ   { float16_t data[]; } DQ;
+layout(std430, binding = 1) readonly buffer BufDK   { float16_t data[]; } DK;
+layout(std430, binding = 2) readonly buffer BufDV   { float16_t data[]; } DV;
+layout(std430, binding = 3) writeonly buffer BufDQKV { float16_t data[]; } DQKV;
+
+void main() {
+    uint half_hd = p.Hd >> 1;
+    uint tot_heads = p.Hq + 2u * p.Hkv;
+    uint gid = gl_GlobalInvocationID.x;
+    uint total = p.B * p.T * tot_heads * half_hd;
+    if (gid >= total) return;
+
+    uint d = gid % half_hd;
+    uint tmp = gid / half_hd;
+    uint h_all = tmp % tot_heads;
+    tmp /= tot_heads;
+    uint t = tmp % p.T;
+    uint b = tmp / p.T;
+
+    uint qkv_stride = tot_heads * p.Hd;
+    uint out_idx = (b * p.T + t) * qkv_stride + h_all * p.Hd + d * 2u;
+
+    if (h_all < p.Hq) {
+        uint in_idx = ((b * p.Hq + h_all) * p.T + t) * p.Hd + d * 2u;
+        float y1 = float(DQ.data[in_idx]);
+        float y2 = float(DQ.data[in_idx + 1u]);
+        float freq = float(t) * pow(10000.0, -float(2u * d) / float(p.Hd));
+        float c = cos(freq), s = sin(freq);
+        DQKV.data[out_idx]      = float16_t(y1 * c + y2 * s);
+        DQKV.data[out_idx + 1u] = float16_t(-y1 * s + y2 * c);
+    } else if (h_all < p.Hq + p.Hkv) {
+        uint hk = h_all - p.Hq;
+        uint in_idx = ((b * p.Hkv + hk) * p.T + t) * p.Hd + d * 2u;
+        float y1 = float(DK.data[in_idx]);
+        float y2 = float(DK.data[in_idx + 1u]);
+        float freq = float(t) * pow(10000.0, -float(2u * d) / float(p.Hd));
+        float c = cos(freq), s = sin(freq);
+        DQKV.data[out_idx]      = float16_t(y1 * c + y2 * s);
+        DQKV.data[out_idx + 1u] = float16_t(-y1 * s + y2 * c);
+    } else {
+        uint hv = h_all - p.Hq - p.Hkv;
+        uint in_idx = ((b * p.Hkv + hv) * p.T + t) * p.Hd + d * 2u;
+        DQKV.data[out_idx]      = DV.data[in_idx];
+        DQKV.data[out_idx + 1u] = DV.data[in_idx + 1u];
+    }
+}

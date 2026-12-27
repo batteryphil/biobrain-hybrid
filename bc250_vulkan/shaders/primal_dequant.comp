@@ -1,0 +1,27 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+// Dequantize QK=32 V3_Q8_0 weights: w_f16[i] = f16(float(q[i]) * float(d[i / 32]))
+// Also computes d_rms into stats[0] in a separate tiny kernel or same pass.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint n_blocks; // total QK=32 blocks = (out_f * in_f) / 32
+} p;
+
+layout(std430, binding = 0) readonly buffer BufQ { i8vec4 data[]; } Q;
+layout(std430, binding = 1) readonly buffer BufD { float16_t data[]; } D;
+layout(std430, binding = 2) writeonly buffer BufW { f16vec4 data[]; } W;
+
+void main() {
+    // Each thread handles 1 i8vec4 (4 elements) -> 8 threads per QK=32 block!
+    uint tid = gl_GlobalInvocationID.x;
+    uint blk = tid >> 3;
+    if (blk >= p.n_blocks) return;
+    float d = float(D.data[blk]);
+    i8vec4 q4 = Q.data[tid];
+    W.data[tid] = f16vec4(vec4(q4) * d);
+}

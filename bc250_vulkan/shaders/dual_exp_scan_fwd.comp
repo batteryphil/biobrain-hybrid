@@ -1,0 +1,40 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// DualExpScan Forward: 1 thread per (b, d) scanning t = 0..T-1 in 2 FP32 registers!
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint B, T, D; } p;
+
+layout(std430, binding = 0) readonly buffer BufX   { float16_t data[]; } X;
+layout(std430, binding = 1) readonly buffer BufLF  { float data[]; } LF;
+layout(std430, binding = 2) readonly buffer BufLS  { float data[]; } LS;
+layout(std430, binding = 3) writeonly buffer BufHF { float16_t data[]; } HF;
+layout(std430, binding = 4) writeonly buffer BufHS { float16_t data[]; } HS;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= p.B * p.D) return;
+    uint b = gid / p.D;
+    uint d = gid - b * p.D;
+
+    float sf = 1.0 / (1.0 + exp(-LF.data[d]));
+    float ss = 1.0 / (1.0 + exp(-LS.data[d]));
+    float af = 0.35 + 0.50 * sf;
+    float as_ = 0.85 + 0.142 * ss;
+    float om_af = 1.0 - af;
+    float om_as = 1.0 - as_;
+
+    float hf = 0.0;
+    float hs = 0.0;
+    uint base = b * p.T * p.D + d;
+    for (uint t = 0u; t < p.T; ++t) {
+        uint idx = base + t * p.D;
+        float xt = float(X.data[idx]);
+        hf = fma(af, hf, om_af * xt);
+        hs = fma(as_, hs, om_as * xt);
+        HF.data[idx] = float16_t(hf);
+        HS.data[idx] = float16_t(hs);
+    }
+}

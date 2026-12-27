@@ -1,0 +1,42 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Lock-free PRIMAL vote RMS pass 1: writes per-WG partial sums into Partial[wg] (ZERO atomics!)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint n_elems, scale_aware; } p;
+
+layout(std430, binding = 0) readonly buffer BufGW    { float data[]; } GW;
+layout(std430, binding = 1) readonly buffer BufD     { float16_t data[]; } D;
+layout(std430, binding = 2) readonly buffer BufStats { float data[]; } Stats;
+layout(std430, binding = 3) writeonly buffer BufP    { float data[]; } Partial;
+
+shared float sdata[256];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint gid = gl_GlobalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * 256u;
+    float d_rms = Stats.data[0];
+
+    float acc = 0.0;
+    for (uint i = gid; i < p.n_elems; i += stride) {
+        float gw = GW.data[i];
+        float u = -gw;
+        if (p.scale_aware != 0u) {
+            float dv = max(float(D.data[i >> 5]), 1e-6);
+            u *= clamp(d_rms / dv, 0.25, 2.5);
+        }
+        bool fin = !(isnan(u) || isinf(u)) && (abs(u) < 1e12);
+        u = fin ? u : 0.0;
+        acc += u * u;
+    }
+    sdata[lid] = acc;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) sdata[lid] += sdata[lid + s];
+        barrier();
+    }
+    if (lid == 0u) Partial.data[gl_WorkGroupID.x] = sdata[0];
+}

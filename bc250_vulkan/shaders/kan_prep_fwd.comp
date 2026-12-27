@@ -1,0 +1,41 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// FastKAN Prep Forward:
+//   z = z_raw + pass_emb[pass_idx]       ([M, R], R=192)
+//   z_silu = silu(z)                     ([M, R])
+//   rbf[m, f, g] = exp(-(tanh(z) - grid[g])^2 * inv_denom) ([M, R*G], G=8, grid=[-1..1])
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint M, R, G, pass_idx;
+} p;
+
+layout(std430, binding = 0) readonly buffer BufZRaw { float16_t data[]; } ZRaw;
+layout(std430, binding = 1) readonly buffer BufPE   { float data[]; } PE;
+layout(std430, binding = 2) writeonly buffer BufZ   { float16_t data[]; } ZOut;
+layout(std430, binding = 3) writeonly buffer BufSiLU { float16_t data[]; } ZSiLU;
+layout(std430, binding = 4) writeonly buffer BufRBF  { float16_t data[]; } RBF;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.M * p.R) return;
+    uint m = idx / p.R;
+    uint r = idx - m * p.R;
+
+    float z = float(ZRaw.data[idx]) + PE.data[p.pass_idx * p.R + r];
+    ZOut.data[idx] = float16_t(z);
+    float sig = 1.0 / (1.0 + exp(-z));
+    ZSiLU.data[idx] = float16_t(z * sig);
+
+    float xt = tanh(z);
+    float h = 2.0 / float(max(p.G - 1u, 1u));
+    float inv_h2 = 1.0 / (h * h);
+    uint rbf_base = idx * p.G;
+    for (uint g = 0u; g < p.G; ++g) {
+        float gp = -1.0 + float(g) * h;
+        float diff = xt - gp;
+        RBF.data[rbf_base + g] = float16_t(exp(-(diff * diff) * inv_h2));
+    }
+}

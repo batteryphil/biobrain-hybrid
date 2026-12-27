@@ -1,0 +1,42 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// RMSNorm Forward: Y[r, j] = X[r, j] * rsqrt(mean(X[r]^2) + eps) * W[j]
+// 1 workgroup (256 threads) per row r in 0..M-1!
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint M, D;
+    float eps;
+} p;
+
+layout(std430, binding = 0) readonly buffer BufX { float16_t data[]; } X;
+layout(std430, binding = 1) readonly buffer BufW { float data[]; } W;
+layout(std430, binding = 2) writeonly buffer BufY { float16_t data[]; } Y;
+
+shared float ssum[256];
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= p.M) return;
+    uint lid = gl_LocalInvocationID.x;
+    uint base = r * p.D;
+
+    float sq = 0.0;
+    for (uint j = lid; j < p.D; j += 256u) {
+        float v = float(X.data[base + j]);
+        sq += v * v;
+    }
+    ssum[lid] = sq;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) ssum[lid] += ssum[lid + s];
+        barrier();
+    }
+    float inv_rms = inversesqrt(ssum[0] / float(p.D) + p.eps);
+    for (uint j = lid; j < p.D; j += 256u) {
+        float v = float(X.data[base + j]) * inv_rms * W.data[j];
+        Y.data[base + j] = float16_t(v);
+    }
+}
