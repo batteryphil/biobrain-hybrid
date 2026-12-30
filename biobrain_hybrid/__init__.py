@@ -9,18 +9,29 @@ from .kernels import (
     verify_and_bench_kernels,
 )
 from .jepa import HybridJEPAPredictor, JEPAConfig, representation_metrics
+from .live_weights import BioBrainLiveSession, exact_mcnemar_p
 from .loop_bridge import BlockAttnRes, FastKANRecurrenceBridge
 from .modeling import BioHybridCache, BioHybridConfig, BioHybridForCausalLM
+from .vanilla_transformer import (
+    VanillaTransformerCache,
+    VanillaTransformerConfig,
+    VanillaTransformerForCausalLM,
+)
 
 __version__ = "0.2.0"
 __all__ = [
     "BioHybridCache",
     "BioHybridConfig",
     "BioHybridForCausalLM",
+    "BioBrainLiveSession",
     "BlockAttnRes",
     "FastKANRecurrenceBridge",
     "HybridJEPAPredictor",
     "JEPAConfig",
+    "VanillaTransformerCache",
+    "VanillaTransformerConfig",
+    "VanillaTransformerForCausalLM",
+    "exact_mcnemar_p",
     "fused_dual_exp_scan",
     "fused_gamma_6tick",
     "fused_point_lif_2tick",

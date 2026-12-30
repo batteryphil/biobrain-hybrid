@@ -33,7 +33,12 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoTokenizer
 
-from biobrain_hybrid import BioHybridConfig, BioHybridForCausalLM
+from biobrain_hybrid import (
+    BioHybridConfig,
+    BioHybridForCausalLM,
+    VanillaTransformerConfig,
+    VanillaTransformerForCausalLM,
+)
 
 ALL_TASKS = (
     "wikitext2",
@@ -386,7 +391,10 @@ def main() -> None:
     p = argparse.ArgumentParser(description="100%-full-split 10-benchmark BioBrain-Hybrid evaluator")
     p.add_argument("--hf-repo", type=str, default="batteryphil/BioBrain-Hybrid-50M-1B")
     p.add_argument("--ckpt", type=str, default=None, help="Local model.pt path (overrides --hf-repo)")
+    p.add_argument("--arch", type=str, default="biobrain", choices=["biobrain", "vanilla"])
     p.add_argument("--preset", type=str, default="50m")
+    p.add_argument("--loop-passes", type=int, default=None, help="Override cfg.loop_passes (e.g. 1 vs 2 ablation)")
+    p.add_argument("--max-len", type=int, default=None, help="Cap evaluation sequence length (<= cfg.max_seq_len)")
     p.add_argument("--tokenizer", type=str, default="HuggingFaceTB/SmolLM2-135M")
     p.add_argument("--tasks", type=str, default="all", help="Comma-separated task list or 'all'")
     p.add_argument("--batch-size", type=int, default=32)
@@ -410,7 +418,10 @@ def main() -> None:
 
     if args.ckpt:
         ckpt_path = Path(args.ckpt)
-        cfg = BioHybridConfig.from_preset(args.preset)
+        if args.arch == "vanilla":
+            cfg = VanillaTransformerConfig.from_preset(args.preset)
+        else:
+            cfg = BioHybridConfig.from_preset(args.preset)
         label = args.label or ckpt_path.stem
     else:
         from huggingface_hub import hf_hub_download
@@ -421,23 +432,35 @@ def main() -> None:
         label = args.label or args.hf_repo
 
     tok = AutoTokenizer.from_pretrained(args.tokenizer)
-    model = BioHybridForCausalLM(cfg).to(device)
+    if args.arch == "vanilla":
+        model = VanillaTransformerForCausalLM(cfg).to(device)
+    else:
+        model = BioHybridForCausalLM(cfg).to(device)
     sd = torch.load(ckpt_path, map_location=device, weights_only=True)
     model.load_state_dict(sd, strict=True)
+    if args.loop_passes is not None and args.arch != "vanilla":
+        # Override after strict load so pass_embedding shape from checkpoint matches cleanly
+        model.config.loop_passes = int(args.loop_passes)
     model.eval()
 
-    max_len = cfg.max_seq_len
+    max_len = min(int(args.max_len), cfg.max_seq_len) if args.max_len is not None else cfg.max_seq_len
     t_all = time.perf_counter()
     report: Dict[str, Any] = {
         "label": label,
         "zero_stp": args.zero_stp,
+        "loop_passes": model.config.loop_passes,
+        "max_len": max_len,
         "params": model.count_params(),
         "kv_cache_kb_per_tok_bf16": round(model.kv_cache_bytes_per_tok_bf16() / 1024.0, 2),
         "perplexity": {},
         "benchmarks": [],
     }
 
-    print(f"[Eval] {label} | device={device} | zero_stp={args.zero_stp} | tasks={tasks}", flush=True)
+    print(
+        f"[Eval] {label} | device={device} | loop_passes={model.config.loop_passes} | "
+        f"max_len={max_len} | zero_stp={args.zero_stp} | tasks={tasks}",
+        flush=True,
+    )
 
     if "wikitext2" in tasks:
         ds = datasets.load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")

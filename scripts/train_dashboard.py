@@ -32,8 +32,9 @@ RAILS_RE = re.compile(r"\[Rails\]\s+step=([\d,]+)\s+rebalanced=(\d+)")
 _GPU_CACHE_LOCK = threading.Lock()
 _GPU_CACHE: Dict[str, Any] = {"ts": 0.0, "data": {}}
 _WS_STATE: Dict[str, Any] = {"running": False, "last_err": None}
+import sys
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-_VENV_PY = Path("/home/phil/.gemini/antigravity/scratch/venv/bin/python")
+_VENV_PY = Path(os.environ.get("BIOBRAIN_PYTHON", sys.executable))
 
 
 def _word_salad_watcher(run_dir: Path, poll_sec: float = 20.0) -> None:

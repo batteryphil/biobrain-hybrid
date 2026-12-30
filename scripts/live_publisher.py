@@ -12,7 +12,7 @@ import urllib.request
 from pathlib import Path
 
 SANITIZE_PREFIXES = (
-    "/home/phil/.gemini/antigravity/scratch/biobrain-hybrid/",
+    str(Path(__file__).resolve().parent.parent) + "/",
 )
 
 
@@ -73,7 +73,7 @@ def push_once(
 def main() -> None:
     p = argparse.ArgumentParser(description="BioBrain-Hybrid GitHub Gist live status publisher")
     p.add_argument("--url", default="http://127.0.0.1:4195/api/status")
-    p.add_argument("--gist-id-file", default="/home/phil/.config/biobrain-live/gist_id")
+    p.add_argument("--gist-id-file", default=str(Path.home() / ".config/biobrain-live/gist_id"))
     p.add_argument("--interval", type=float, default=30.0)
     p.add_argument("--heartbeat", type=float, default=600.0)
     args = p.parse_args()

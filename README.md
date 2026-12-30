@@ -9,8 +9,11 @@
 Developed solo on a single consumer **16 GB AMD Radeon RX 9060 XT (RDNA4)** — every benchmark below is strictly controlled, reproduced from real runs, and backed by raw JSON logs in [`results/`](results/).
 
 - **Released Weights (Apache-2.0):**
-  - [`batteryphil/BioBrain-Hybrid-50M-3B`](https://huggingface.co/batteryphil/BioBrain-Hybrid-50M-3B) *(latest flagship — `50.37M` params, `3.00B` real tokens)*
+  - [`batteryphil/Echo-1-150M-PRIMAL`](https://huggingface.co/batteryphil/Echo-1-150M-PRIMAL) *(latest experimental flagship — `148.71M` 2-pass looped 3:1 hybrid, `6.0 KB/tok` KV, `3.55B` tokens trained in shadowless `PRIMAL V3_Q8_0` across RX 9060 XT + salvaged PS5 APU `AMD BC-250` 37-shader Vulkan engine; Base Soup + raw BC-250 export + Replay-SFT)*
+  - [`batteryphil/BioBrain-Hybrid-50M-3B`](https://huggingface.co/batteryphil/BioBrain-Hybrid-50M-3B) *(`50.37M` params, `3.00B` real tokens)*
   - [`batteryphil/BioBrain-Hybrid-50M-1B`](https://huggingface.co/batteryphil/BioBrain-Hybrid-50M-1B) *(`1.00B` Stage 1 checkpoint)*
+- **Companion Open-Source Quantization & Shadowless PRIMAL Stack (Apache-2.0):** [`github.com/batteryphil/PRIME-Quant`](https://github.com/batteryphil/PRIME-Quant)
+- **Native PS5 APU (`AMD BC-250`) 37-Shader RADV Vulkan PRIMAL Trainer:** [`bc250_vulkan/`](bc250_vulkan/)
 - **Scaling Blueprint (`50M → 150M → 1.5B → 7B`):** [`docs/SCALING_ROADMAP.md`](docs/SCALING_ROADMAP.md)
 - **Compute Grants & Sponsorship Kit:** [`docs/GRANT_APPLICATIONS.md`](docs/GRANT_APPLICATIONS.md)
 
@@ -30,7 +33,7 @@ Every 4-layer macro-block pairs **3 Bio-Recurrent layers** with **1 CA3 Hippocam
 | Model Scale | Total Params | Layers (`Bio : CA3`) | KV Cache / Token (BF16) | vs Full Transformer |
 |---|---:|:---:|---:|---:|
 | **`50m` *(released)*** | `50.37M` | `9 : 3` | **`6.75 KB`** | **`4.0×` smaller** |
-| **`150m`** | `~150M` | `12 : 4` | **`12.0 KB`** | **`4.0×` smaller** |
+| **`loop_150m` (`Echo-1`, *released*)** | `148.71M` | `12 : 4` *(2-pass loop = `24` eff.)* | **`6.00 KB`** *(GQA)* | **`8.0×` smaller** |
 | **`350m`** | `~350M` | `18 : 6` | **`12.0 KB`** *(GQA)* | **`8.0×` smaller** |
 | **`7b` *(blueprint)*** | `~7.0B` | `24 : 8` | **`32.8 KB`** *(GQA)* | **`4.0×` smaller vs Llama-3-8B** |
 
