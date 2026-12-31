@@ -497,10 +497,12 @@ class BioHybridForCausalLM(nn.Module):
         ckpt_block: bool,
         bs: Optional[List[torch.Tensor]],
         ar_idx: int,
+        ckpt_every2: bool = False,
     ) -> Tuple[torch.Tensor, int]:
         bsize = max(1, self.config.attn_res_block_size)
         for offset, li in enumerate(range(start, end)):
-            x = self._run_block(self.blocks[li], x, zero_stp=zero_stp, ckpt=ckpt_block)
+            use_ckpt = ckpt_block or (ckpt_every2 and (li % 2 == 0))
+            x = self._run_block(self.blocks[li], x, zero_stp=zero_stp, ckpt=use_ckpt)
             if self.attn_res is not None and bs is not None:
                 if (offset + 1) % bsize == 0 or (li + 1) == end:
                     x = self.attn_res[ar_idx](x, bs)
@@ -516,11 +518,19 @@ class BioHybridForCausalLM(nn.Module):
         ckpt_block: bool,
         bs: Optional[List[torch.Tensor]],
         ar_idx: int,
+        ckpt_every2: bool = False,
     ) -> Tuple[torch.Tensor, int]:
         if p > 0 and self.kan_bridge is not None:
             x = self.kan_bridge(x, pass_idx=p - 1)
         return self._run_segment(
-            self.config.loop_start, self.config.loop_end, x, zero_stp, ckpt_block, bs, ar_idx
+            self.config.loop_start,
+            self.config.loop_end,
+            x,
+            zero_stp,
+            ckpt_block,
+            bs,
+            ar_idx,
+            ckpt_every2=ckpt_every2,
         )
 
     def forward_hidden(
@@ -546,6 +556,7 @@ class BioHybridForCausalLM(nn.Module):
             return (h, [h]) if return_pass_hiddens else h
 
         ckpt_blk = checkpoint_mode == "block"
+        ckpt_every2 = checkpoint_mode == "every2"
         ckpt_pass_all = checkpoint_mode == "pass" and self.training and torch.is_grad_enabled()
         ckpt_pass_0 = checkpoint_mode == "pass0" and self.training and torch.is_grad_enabled()
         ckpt_pass_01 = checkpoint_mode == "pass01" and self.training and torch.is_grad_enabled()
@@ -553,7 +564,9 @@ class BioHybridForCausalLM(nn.Module):
         ar_idx = 0
 
         # Prelude
-        x, ar_idx = self._run_segment(0, self.config.loop_start, x, zero_stp, ckpt_blk, bs, ar_idx)
+        x, ar_idx = self._run_segment(
+            0, self.config.loop_start, x, zero_stp, ckpt_blk, bs, ar_idx, ckpt_every2=ckpt_every2
+        )
 
         # Looped middle core
         pass_hiddens: List[torch.Tensor] = []
@@ -599,12 +612,23 @@ class BioHybridForCausalLM(nn.Module):
 
                     x = torch_checkpoint(_pass_no_ar, x, use_reentrant=False)
             else:
-                x, ar_idx = self._run_core_pass(p, x, zero_stp, ckpt_blk, bs, ar_idx)
+                x, ar_idx = self._run_core_pass(
+                    p, x, zero_stp, ckpt_blk, bs, ar_idx, ckpt_every2=ckpt_every2
+                )
             if return_pass_hiddens:
                 pass_hiddens.append(x)
 
         # Coda
-        x, ar_idx = self._run_segment(self.config.loop_end, self.config.n_layers, x, zero_stp, ckpt_blk, bs, ar_idx)
+        x, ar_idx = self._run_segment(
+            self.config.loop_end,
+            self.config.n_layers,
+            x,
+            zero_stp,
+            ckpt_blk,
+            bs,
+            ar_idx,
+            ckpt_every2=ckpt_every2,
+        )
 
         h = self.norm_f(x)
         if self.factorized:
@@ -616,20 +640,38 @@ class BioHybridForCausalLM(nn.Module):
     def forward(self, ids: torch.Tensor, zero_stp: bool = False) -> torch.Tensor:
         return self._proj_head(self.forward_hidden(ids, zero_stp=zero_stp))
 
+    def _ce_chunk(self, h_c: torch.Tensor, y_c: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        logits_c = F.linear(h_c, w)
+        sc = self.config.logit_softcap
+        if sc > 0.0:
+            logits_c = torch.tanh(logits_c * (1.0 / sc)) * sc
+        return F.cross_entropy(logits_c.float(), y_c, reduction="sum")
+
     def _chunked_ce(self, h_flat: torch.Tensor, y_flat: torch.Tensor) -> torch.Tensor:
         n_toks = y_flat.numel()
         chunk = self.config.ce_chunk_toks
         loss_sum = torch.zeros((), device=h_flat.device, dtype=torch.float32)
+        can_ckpt = (
+            self.training
+            and torch.is_grad_enabled()
+            and n_toks > chunk
+            and (self.lm_head is None or self.lm_head.bias is None)
+        )
+        w = self.lm_head.weight if self.lm_head is not None else self.emb.weight
         for start in range(0, n_toks, chunk):
             end = min(start + chunk, n_toks)
-            if self.lm_head is not None:
+            if can_ckpt:
+                loss_sum = loss_sum + torch_checkpoint(
+                    self._ce_chunk, h_flat[start:end], y_flat[start:end], w, use_reentrant=False
+                )
+            elif self.lm_head is not None and self.lm_head.bias is not None:
                 logits_c = self.lm_head(h_flat[start:end])
+                sc = self.config.logit_softcap
+                if sc > 0.0:
+                    logits_c = torch.tanh(logits_c * (1.0 / sc)) * sc
+                loss_sum = loss_sum + F.cross_entropy(logits_c.float(), y_flat[start:end], reduction="sum")
             else:
-                logits_c = F.linear(h_flat[start:end], self.emb.weight)
-            sc = self.config.logit_softcap
-            if sc > 0.0:
-                logits_c = torch.tanh(logits_c * (1.0 / sc)) * sc
-            loss_sum = loss_sum + F.cross_entropy(logits_c.float(), y_flat[start:end], reduction="sum")
+                loss_sum = loss_sum + self._ce_chunk(h_flat[start:end], y_flat[start:end], w)
         return loss_sum / float(n_toks)
 
     def chunked_loss(

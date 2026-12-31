@@ -244,7 +244,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--cooldown-steps", type=int, default=0, help="Length of WSD cosine cooldown phase")
     p.add_argument("--stage-mode", type=str, default="auto", choices=["auto", "s1", "s2", "s3"])
     p.add_argument("--curriculum-tokens", type=float, default=20e9, help="Token horizon over which auto S1->S2->S3 progresses")
-    p.add_argument("--checkpoint-mode", type=str, default="pass0", choices=["none", "pass0", "pass", "block"])
+    p.add_argument("--checkpoint-mode", type=str, default="pass0", choices=["none", "pass0", "pass01", "pass", "every2", "block"])
     p.add_argument("--aux-subsample", type=float, default=0.125)
     p.add_argument("--jepa-lambda", type=float, default=0.025)
     p.add_argument("--jepa-mode", type=str, default="vicreg", choices=["vicreg", "infonce", "ema_infonce", "dual_loop"])

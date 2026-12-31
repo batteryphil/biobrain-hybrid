@@ -15,6 +15,7 @@ and CPU inference work portably on any laptop.
 
 from __future__ import annotations
 
+import os
 import time
 from typing import Any, Dict, Tuple
 
@@ -517,13 +518,134 @@ if _HAS_TRITON:
 
 
 # ==============================================================================
-# Public Dispatchers (GPU -> Triton ALWAYS, CPU -> exact PyTorch reference)
+# Exact Chunkwise Parallel Tensor-Core Implementations (STP & DualExpScan)
+# ==============================================================================
+def chunked_stp_memory(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    a: torch.Tensor,
+    chunk_size: int = 64,
+) -> torch.Tensor:
+    """Exact chunkwise algebraic form of S_t = a_h S_{t-1} + k_t v_t^T, y_t = q_t^T S_t.
+
+    Replaces the sequential T-step CUDA register loop with batched Tensor-Core GEMMs
+    while remaining 100% mathematically equivalent in both forward and backward passes.
+    """
+    orig_dtype = q.dtype
+    B, H, T, K = q.shape
+    C = min(max(1, int(chunk_size)), T)
+    pad = (C - (T % C)) % C
+    if pad:
+        q = F.pad(q, (0, 0, 0, pad))
+        k = F.pad(k, (0, 0, 0, pad))
+        v = F.pad(v, (0, 0, 0, pad))
+    T_pad = T + pad
+    N = T_pad // C
+
+    qc = q.reshape(B, H, N, C, K)
+    kc = k.reshape(B, H, N, C, K)
+    vc = v.reshape(B, H, N, C, K)
+
+    log_a = torch.log(a.float().clamp(min=1e-6))
+    idx = torch.arange(C, device=q.device, dtype=torch.float32)
+    diff = idx[:, None] - idx[None, :]
+    M_intra = torch.where(
+        (diff >= 0).unsqueeze(0),
+        torch.exp(log_a[:, None, None] * diff.clamp(min=0).unsqueeze(0)),
+        0.0,
+    ).view(1, H, 1, C, C)
+
+    qk = torch.matmul(qc, kc.transpose(-1, -2))
+    attn = (qk.float() * M_intra).to(vc.dtype)
+    y_intra = torch.matmul(attn, vc)
+
+    if N > 1:
+        k_decay = torch.exp(log_a[:, None] * (C - 1.0 - idx)[None, :]).view(1, H, 1, C, 1)
+        dS = torch.matmul((kc.float() * k_decay).to(kc.dtype).transpose(-1, -2), vc).float()
+        c_idx = torch.arange(N, device=q.device, dtype=torch.float32)
+        c_diff = c_idx[:, None] - c_idx[None, :] - 1.0
+        M_inter = torch.where(
+            (c_diff >= 0).unsqueeze(0),
+            torch.exp(log_a[:, None, None] * (C * c_diff.clamp(min=0)).unsqueeze(0)),
+            0.0,
+        ).view(1, H, N, N)
+        S_prev = torch.matmul(M_inter, dS.reshape(B, H, N, K * K)).view(B, H, N, K, K)
+        q_decay = torch.exp(log_a[:, None] * (idx + 1.0)[None, :]).view(1, H, 1, C, 1)
+        y_inter = torch.matmul((qc.float() * q_decay).to(qc.dtype), S_prev.to(qc.dtype))
+        y = y_intra + y_inter
+    else:
+        y = y_intra
+
+    return y.reshape(B, H, T_pad, K)[:, :, :T, :].to(orig_dtype)
+
+
+def _chunked_exp_scan_1d(x: torch.Tensor, a: torch.Tensor, chunk_size: int = 64) -> torch.Tensor:
+    """Exact chunkwise algebraic form of h_t = a h_{t-1} + (1 - a) x_t via batched GEMMs."""
+    orig_dtype = x.dtype
+    B, T, D = x.shape
+    C = min(max(1, int(chunk_size)), T)
+    pad = (C - (T % C)) % C
+    if pad:
+        x = F.pad(x, (0, 0, 0, pad))
+    T_pad = T + pad
+    N = T_pad // C
+
+    x_dcbn = x.reshape(B, N, C, D).permute(3, 2, 0, 1).reshape(D, C, B * N)
+    log_a = torch.log(a.float().clamp(min=1e-6))
+    b = 1.0 - a.float()
+    idx = torch.arange(C, device=x.device, dtype=torch.float32)
+    diff = idx[:, None] - idx[None, :]
+    M_intra = torch.where(
+        (diff >= 0).unsqueeze(0),
+        b[:, None, None] * torch.exp(log_a[:, None, None] * diff.clamp(min=0).unsqueeze(0)),
+        0.0,
+    )
+    h_intra = torch.bmm(M_intra.to(x.dtype), x_dcbn)
+
+    if N > 1:
+        delta_h = h_intra[:, C - 1, :].view(D, B, N).transpose(1, 2).float()
+        c_idx = torch.arange(N, device=x.device, dtype=torch.float32)
+        c_diff = c_idx[:, None] - c_idx[None, :] - 1.0
+        M_inter = torch.where(
+            (c_diff >= 0).unsqueeze(0),
+            torch.exp(log_a[:, None, None] * (C * c_diff.clamp(min=0)).unsqueeze(0)),
+            0.0,
+        )
+        h_prev = torch.bmm(M_inter, delta_h)
+        q_decay = torch.exp(log_a[:, None] * (idx + 1.0)[None, :])
+        h_inter = (q_decay[:, :, None, None] * h_prev.transpose(1, 2)[:, None, :, :]).reshape(
+            D, C, B * N
+        )
+        h = h_intra.float() + h_inter
+    else:
+        h = h_intra.float()
+
+    return h.view(D, C, B, N).permute(2, 3, 1, 0).reshape(B, T_pad, D)[:, :T, :].to(orig_dtype)
+
+
+def chunked_dual_exp_scan(
+    x: torch.Tensor,
+    alpha_f: torch.Tensor,
+    alpha_s: torch.Tensor,
+    chunk_size: int = 64,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    hf = _chunked_exp_scan_1d(x, alpha_f, chunk_size=chunk_size)
+    hs = _chunked_exp_scan_1d(x, alpha_s, chunk_size=chunk_size)
+    return hf, hs
+
+
+# ==============================================================================
+# Public Dispatchers (GPU -> Triton/Chunked Tensor-Core, CPU -> exact reference)
 # ==============================================================================
 def fused_dual_exp_scan(
     x: torch.Tensor, alpha_f: torch.Tensor, alpha_s: torch.Tensor
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     if not x.is_cuda:
         return ref_dual_exp_scan(x, alpha_f, alpha_s)
+    backend = os.environ.get("BIOBRAIN_SCAN_BACKEND", "triton").lower()
+    if backend == "chunked" and x.shape[1] >= 64:
+        return chunked_dual_exp_scan(x, alpha_f, alpha_s, chunk_size=64)
     _require_triton()
     return _FusedDualExpScanFn.apply(x, alpha_f, alpha_s)
 
@@ -533,6 +655,9 @@ def fused_stp_memory(
 ) -> torch.Tensor:
     if not q.is_cuda:
         return ref_stp_memory(q, k, v, a)
+    backend = os.environ.get("BIOBRAIN_STP_BACKEND", "chunked").lower()
+    if backend == "chunked" and q.shape[2] >= 64:
+        return chunked_stp_memory(q, k, v, a, chunk_size=64)
     _require_triton()
     return _FusedSTPMemoryFn.apply(q, k, v, a)
 
