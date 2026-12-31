@@ -369,7 +369,7 @@ def run_training(
     best_ppl = float("inf")
     latest_path = out_dir / "latest.pt"
     if args.resume and latest_path.exists():
-        ck = torch.load(latest_path, map_location=device, weights_only=False)
+        ck = torch.load(latest_path, map_location="cpu", weights_only=False)
         raw_model.load_state_dict(ck["model"])
         opt.load_state_dict(ck["opt"])
         start_step = int(ck["step"])
@@ -380,6 +380,10 @@ def run_training(
             jepa_opt.load_state_dict(ck["jepa_opt"])
         if ck.get("stream_state") is not None:
             loader.load_state_dict(ck["stream_state"])
+        del ck
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats()
         print(
             f"[Resume] step={start_step:,}/{args.steps:,} ({start_step * toks_per_step / 1e9:.3f}B tok) | "
             f"best_ppl={best_ppl:.3f} | milestones={sorted(saved_milestones)}",
