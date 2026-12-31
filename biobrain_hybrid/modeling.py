@@ -80,6 +80,16 @@ class BioHybridConfig:
                 use_kan_bridge=True, bridge_rank=256, bridge_grid=8,
                 use_attn_res=True, attn_res_block_size=4, logit_softcap=30.0,
             )
+        if key in ("loop_1b", "loop1b"):
+            return cls(
+                vocab_size=49152, emb_dim=2048, d_model=2048, n_layers=20,
+                ca3_layers=(3, 7, 11, 15, 19), n_heads_ca3=16, kv_heads_ca3=4,
+                stp_heads=48, stp_dk=32, ffn_bio=5376, ffn_ca3=5376, max_seq_len=4096,
+                tied_embeddings=True,
+                loop_start=4, loop_end=16, loop_passes=2,
+                use_kan_bridge=True, bridge_rank=384, bridge_grid=8,
+                use_attn_res=True, attn_res_block_size=4, logit_softcap=30.0,
+            )
         if key == "350m":
             return cls(
                 vocab_size=49152, emb_dim=1024, d_model=1024, n_layers=24,
@@ -101,7 +111,9 @@ class BioHybridConfig:
                 stp_heads=64, stp_dk=32, ffn_bio=11520, ffn_ca3=12800, max_seq_len=8192,
                 tied_embeddings=False,
             )
-        raise ValueError(f"Unknown preset '{name}'. Choose from: 50m, 150m, loop_150m, loop_300m, 350m, 1.5b, 7b.")
+        raise ValueError(
+            f"Unknown preset '{name}'. Choose from: 50m, 150m, loop_150m, loop_300m, loop_1b, 350m, 1.5b, 7b."
+        )
 
     def to_json(self, path: str | Path) -> None:
         d = asdict(self)
