@@ -53,6 +53,9 @@ ALL_TASKS = (
     "boolq",
 )
 
+EXTRA_TASKS = ("mmlu",)
+VALID_TASKS = ALL_TASKS + EXTRA_TASKS
+
 
 def _autocast_ctx(device: torch.device, dtype_mode: str):
     if device.type == "cuda" and dtype_mode in ("auto", "bf16"):
@@ -387,16 +390,32 @@ def boolq_item(row):
     return prompt, [" no", " yes"], (1 if row["answer"] else 0)
 
 
+def mmlu_item(row):
+    subj = str(row["subject"]).replace("_", " ")
+    c = row["choices"]
+    prompt = (
+        f"The following are multiple choice questions (with answers) about {subj}.\n\n"
+        f"{row['question'].strip()}\n"
+        f"A. {c[0].strip()}\n"
+        f"B. {c[1].strip()}\n"
+        f"C. {c[2].strip()}\n"
+        f"D. {c[3].strip()}\n"
+        f"Answer:"
+    )
+    return prompt, [" A", " B", " C", " D"], int(row["answer"])
+
+
 def main() -> None:
-    p = argparse.ArgumentParser(description="100%-full-split 10-benchmark BioBrain-Hybrid evaluator")
+    p = argparse.ArgumentParser(description="100%-full-split 10-benchmark (+MMLU) BioBrain-Hybrid evaluator")
     p.add_argument("--hf-repo", type=str, default="batteryphil/BioBrain-Hybrid-50M-1B")
     p.add_argument("--ckpt", type=str, default=None, help="Local model.pt path (overrides --hf-repo)")
+    p.add_argument("--config", type=str, default=None, help="Optional config.json path (overrides --preset)")
     p.add_argument("--arch", type=str, default="biobrain", choices=["biobrain", "vanilla"])
     p.add_argument("--preset", type=str, default="50m")
     p.add_argument("--loop-passes", type=int, default=None, help="Override cfg.loop_passes (e.g. 1 vs 2 ablation)")
     p.add_argument("--max-len", type=int, default=None, help="Cap evaluation sequence length (<= cfg.max_seq_len)")
     p.add_argument("--tokenizer", type=str, default="HuggingFaceTB/SmolLM2-135M")
-    p.add_argument("--tasks", type=str, default="all", help="Comma-separated task list or 'all'")
+    p.add_argument("--tasks", type=str, default="all", help="Comma-separated task list, 'all', or 'all+mmlu'")
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda"])
     p.add_argument("--dtype", type=str, default="auto", choices=["auto", "bf16", "fp32"])
@@ -407,10 +426,15 @@ def main() -> None:
 
     import datasets
 
-    tasks = list(ALL_TASKS) if args.tasks == "all" else [t.strip() for t in args.tasks.split(",") if t.strip()]
-    unknown = [t for t in tasks if t not in ALL_TASKS]
+    if args.tasks == "all":
+        tasks = list(ALL_TASKS)
+    elif args.tasks == "all+mmlu":
+        tasks = list(ALL_TASKS) + ["mmlu"]
+    else:
+        tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
+    unknown = [t for t in tasks if t not in VALID_TASKS]
     if unknown:
-        raise ValueError(f"Unknown tasks: {unknown}. Valid: {ALL_TASKS}")
+        raise ValueError(f"Unknown tasks: {unknown}. Valid: {VALID_TASKS}")
 
     device = torch.device(
         ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
@@ -419,25 +443,29 @@ def main() -> None:
     if args.ckpt:
         ckpt_path = Path(args.ckpt)
         if args.arch == "vanilla":
-            cfg = VanillaTransformerConfig.from_preset(args.preset)
+            cfg = VanillaTransformerConfig.from_json(args.config) if args.config else VanillaTransformerConfig.from_preset(args.preset)
         else:
-            cfg = BioHybridConfig.from_preset(args.preset)
+            cfg = BioHybridConfig.from_json(args.config) if args.config else BioHybridConfig.from_preset(args.preset)
         label = args.label or ckpt_path.stem
     else:
         from huggingface_hub import hf_hub_download
 
         ckpt_path = Path(hf_hub_download(args.hf_repo, "model.pt"))
-        cfg_path = Path(hf_hub_download(args.hf_repo, "config.json"))
+        cfg_path = Path(args.config) if args.config else Path(hf_hub_download(args.hf_repo, "config.json"))
         cfg = BioHybridConfig.from_json(cfg_path)
         label = args.label or args.hf_repo
 
     tok = AutoTokenizer.from_pretrained(args.tokenizer)
+    model_dtype = torch.bfloat16 if (device.type == "cuda" and args.dtype == "bf16") else torch.float32
     if args.arch == "vanilla":
-        model = VanillaTransformerForCausalLM(cfg).to(device)
+        model = VanillaTransformerForCausalLM(cfg).to(device=device, dtype=model_dtype)
     else:
-        model = BioHybridForCausalLM(cfg).to(device)
-    sd = torch.load(ckpt_path, map_location=device, weights_only=True)
+        model = BioHybridForCausalLM(cfg).to(device=device, dtype=model_dtype)
+    sd = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     model.load_state_dict(sd, strict=True)
+    del sd
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     if args.loop_passes is not None and args.arch != "vanilla":
         # Override after strict load so pass_embedding shape from checkpoint matches cleanly
         model.config.loop_passes = int(args.loop_passes)
@@ -479,6 +507,7 @@ def main() -> None:
         ("hellaswag", "hellaswag_val_full", lambda: datasets.load_dataset("Rowan/hellaswag", split="validation"), hellaswag_item, 25.0),
         ("openbookqa", "openbookqa_test_full", lambda: datasets.load_dataset("allenai/openbookqa", "main", split="test"), openbookqa_item, 25.0),
         ("boolq", "boolq_val_full", lambda: datasets.load_dataset("google/boolq", split="validation"), boolq_item, 50.0),
+        ("mmlu", "mmlu_test_full", lambda: datasets.load_dataset("cais/mmlu", "all", split="test"), mmlu_item, 25.0),
     ]
     cached_sciq = None
     for key, name, loader, fn, chance in mc_specs:
