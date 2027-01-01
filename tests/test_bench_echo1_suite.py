@@ -72,3 +72,110 @@ def test_bench_suite_quick_smoke_cpu(tmp_path: Path) -> None:
     assert len(report["speed"]["decode_context_scaling"]) == 4
     assert len(report["speed"]["decode_batch_scaling"]) == 2
     assert (out_dir / "SUMMARY.md").exists()
+
+
+def test_prefill_cache_matches_serial_forward_step() -> None:
+    import torch
+    from biobrain_hybrid import BioHybridConfig, BioHybridForCausalLM
+
+    torch.manual_seed(0)
+    configs = [
+        (
+            "looped",
+            BioHybridConfig(
+                vocab_size=128,
+                emb_dim=32,
+                d_model=32,
+                n_layers=6,
+                ca3_layers=(2, 5),
+                n_heads_ca3=4,
+                kv_heads_ca3=2,
+                stp_heads=4,
+                stp_dk=8,
+                ffn_bio=64,
+                ffn_ca3=64,
+                max_seq_len=64,
+                loop_start=1,
+                loop_end=4,
+                loop_passes=2,
+                use_kan_bridge=True,
+                bridge_rank=16,
+                bridge_grid=4,
+                use_attn_res=True,
+                attn_res_block_size=2,
+            ),
+            False,
+        ),
+        (
+            "looped_zero_stp",
+            BioHybridConfig(
+                vocab_size=128,
+                emb_dim=32,
+                d_model=32,
+                n_layers=6,
+                ca3_layers=(2, 5),
+                n_heads_ca3=4,
+                kv_heads_ca3=2,
+                stp_heads=4,
+                stp_dk=8,
+                ffn_bio=64,
+                ffn_ca3=64,
+                max_seq_len=64,
+                loop_start=1,
+                loop_end=4,
+                loop_passes=2,
+                use_kan_bridge=True,
+                bridge_rank=16,
+                bridge_grid=4,
+                use_attn_res=True,
+                attn_res_block_size=2,
+            ),
+            True,
+        ),
+        (
+            "non_looped",
+            BioHybridConfig(
+                vocab_size=128,
+                emb_dim=32,
+                d_model=32,
+                n_layers=4,
+                ca3_layers=(1, 3),
+                n_heads_ca3=4,
+                kv_heads_ca3=2,
+                stp_heads=4,
+                stp_dk=8,
+                ffn_bio=64,
+                ffn_ca3=64,
+                max_seq_len=64,
+                loop_passes=1,
+                use_kan_bridge=False,
+                use_attn_res=False,
+            ),
+            False,
+        ),
+    ]
+
+    prompt = torch.randint(0, 128, (2, 13))
+    cont = torch.randint(0, 128, (2, 4))
+    full = torch.cat([prompt, cont], dim=1)
+
+    for name, cfg, zero_stp in configs:
+        m = BioHybridForCausalLM(cfg).eval()
+        with torch.no_grad():
+            # Serial baseline
+            c_ser = m.init_cache(2)
+            ser_logits = []
+            for t in range(full.size(1)):
+                l_t = m.forward_step(full[:, t : t + 1], c_ser, zero_stp=zero_stp)
+                if t >= prompt.size(1) - 1:
+                    ser_logits.append(l_t)
+
+            # Parallel prefill + 4 incremental steps
+            c_par = m.init_cache(2)
+            par_logits = [m.prefill_cache(prompt, c_par, zero_stp=zero_stp)]
+            for t in range(cont.size(1)):
+                par_logits.append(m.forward_step(cont[:, t : t + 1], c_par, zero_stp=zero_stp))
+
+            assert c_par.pos == c_ser.pos, f"{name}: pos mismatch"
+            for i, (ls, lp) in enumerate(zip(ser_logits, par_logits)):
+                torch.testing.assert_close(lp, ls, atol=1e-4, rtol=1e-4, msg=f"{name} step {i}")

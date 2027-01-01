@@ -168,9 +168,7 @@ def greedy_decode_cached(
     try:
         cache = model.init_cache(prompt_ids.size(0), device=device, dtype=model_dtype)
         with _autocast_ctx(device, dtype_mode):
-            logits = None
-            for t in range(prompt_ids.size(1)):
-                logits = model.forward_step(prompt_ids[:, t : t + 1], cache, zero_stp=zero_stp)[:, -1, :]
+            logits = model.prefill_cache(prompt_ids, cache, zero_stp=zero_stp)[:, -1, :]
             _sync(device)
             t0 = time.perf_counter()
             gen_cols: List[torch.Tensor] = []

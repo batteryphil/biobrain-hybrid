@@ -198,6 +198,34 @@ class STPMemory(nn.Module):
         y = fused_stp_memory(q.transpose(1, 2), k.transpose(1, 2), v_eff.transpose(1, 2), a)
         return self.w_out(y.transpose(1, 2).contiguous().view(B, T, H * K))
 
+    def prefill(
+        self, x: torch.Tensor, zero_stp: bool = False
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        B, T, _ = x.shape
+        H, K = self.n_heads, self.d_k
+        if zero_stp:
+            return (
+                torch.zeros_like(x),
+                torch.zeros(B, H, K, K, device=x.device, dtype=torch.float32),
+            )
+        h = self.norm(x)
+        q = F.normalize(self.w_q(h).view(B, T, H, K), dim=-1, eps=1e-5)
+        k = F.normalize(self.w_k(h).view(B, T, H, K), dim=-1, eps=1e-5)
+        v = self.w_v(h).view(B, T, H, K)
+        g = torch.sigmoid(self.w_depl(h)).unsqueeze(-1)
+        a = 0.72 + 0.265 * torch.sigmoid(self.decay_logit.float())
+        v_scale = torch.sqrt((1.0 - a).clamp(min=1e-4)).view(1, 1, H, 1).to(h.dtype)
+        v_eff = v * g.to(h.dtype) * v_scale
+        q_h = q.transpose(1, 2)
+        k_h = k.transpose(1, 2)
+        v_h = v_eff.transpose(1, 2)
+        y = fused_stp_memory(q_h, k_h, v_h, a)
+        out = self.w_out(y.transpose(1, 2).contiguous().view(B, T, H * K))
+        exps = torch.arange(T - 1, -1, -1, device=x.device, dtype=torch.float32)
+        dec = (a.view(1, H, 1) ** exps.view(1, 1, T)).unsqueeze(-1)
+        S_final = torch.matmul((k_h.float() * dec).transpose(-1, -2), v_h.float())
+        return out, S_final
+
     def step(
         self, x_1: torch.Tensor, S: torch.Tensor, zero_stp: bool = False
     ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -268,6 +296,34 @@ class CA3HippocampalAttention(nn.Module):
             k = k.repeat_interleave(rep, dim=1)
             v = v.repeat_interleave(rep, dim=1)
         y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        return self.out(y.transpose(1, 2).contiguous().view(B, T, D))
+
+    def prefill(
+        self, x: torch.Tensor, k_buf: torch.Tensor, v_buf: torch.Tensor
+    ) -> torch.Tensor:
+        B, T, D = x.shape
+        h = self.norm(x)
+        if self.kv_heads == self.n_heads:
+            q, k, v = self.qkv(h).chunk(3, dim=-1)
+        else:
+            kv_dim = self.kv_heads * self.head_dim
+            q, k, v = self.qkv(h).split([D, kv_dim, kv_dim], dim=-1)
+        q = q.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        k = k.view(B, T, self.kv_heads, self.head_dim).transpose(1, 2)
+        v = v.view(B, T, self.kv_heads, self.head_dim).transpose(1, 2)
+        cos = self.cos_cached[:, :, :T, :].to(q.dtype)
+        sin = self.sin_cached[:, :, :T, :].to(q.dtype)
+        q = _apply_rope(q, cos, sin)
+        k = _apply_rope(k, cos, sin)
+        k_buf[:, :, :T, :] = k.to(k_buf.dtype)
+        v_buf[:, :, :T, :] = v.to(v_buf.dtype)
+        if self.kv_heads != self.n_heads:
+            rep = self.n_heads // self.kv_heads
+            k_exp = k.repeat_interleave(rep, dim=1)
+            v_exp = v.repeat_interleave(rep, dim=1)
+        else:
+            k_exp, v_exp = k, v
+        y = F.scaled_dot_product_attention(q, k_exp, v_exp, is_causal=True)
         return self.out(y.transpose(1, 2).contiguous().view(B, T, D))
 
     def step(
@@ -355,6 +411,14 @@ class BioRecurrentBlock(nn.Module):
         hf, hs = self.scan(self.norm_s(x))
         return x + self.mlp(hf, hs)
 
+    def prefill(
+        self, x: torch.Tensor, zero_stp: bool = False
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        stp_out, stp_final = self.stp.prefill(x, zero_stp=zero_stp)
+        x = x + stp_out
+        hf, hs = self.scan(self.norm_s(x))
+        return x + self.mlp(hf, hs), stp_final, hf[:, -1, :].float(), hs[:, -1, :].float()
+
     def step(
         self,
         x_1: torch.Tensor,
@@ -383,6 +447,13 @@ class CA3HybridBlock(nn.Module):
         x = x + self.attn(x)
         hf, hs = self.scan(self.norm_s(x))
         return x + self.mlp(hf, hs)
+
+    def prefill(
+        self, x: torch.Tensor, k_buf: torch.Tensor, v_buf: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        x = x + self.attn.prefill(x, k_buf, v_buf)
+        hf, hs = self.scan(self.norm_s(x))
+        return x + self.mlp(hf, hs), hf[:, -1, :].float(), hs[:, -1, :].float()
 
     def step(
         self,
@@ -856,6 +927,79 @@ class BioHybridForCausalLM(nn.Module):
                     ar_idx += 1
         return x, ar_idx
 
+    def _prefill_segment(
+        self,
+        start: int,
+        end: int,
+        pass_idx: int,
+        x: torch.Tensor,
+        cache: BioHybridCache,
+        zero_stp: bool,
+        bs: Optional[List[torch.Tensor]],
+        ar_idx: int,
+    ) -> Tuple[torch.Tensor, int]:
+        bsize = max(1, self.config.attn_res_block_size)
+        for offset, i in enumerate(range(start, end)):
+            key = (i, pass_idx)
+            blk = self.blocks[i]
+            if i in self.ca3_set:
+                x, hf_n, hs_n = blk.prefill(
+                    x,
+                    cache.pass_ca3_k[key],
+                    cache.pass_ca3_v[key],
+                )
+            else:
+                x, s_n, hf_n, hs_n = blk.prefill(x, zero_stp=zero_stp)
+                cache.pass_stp_S[key] = s_n
+            cache.pass_scan_hf[key] = hf_n
+            cache.pass_scan_hs[key] = hs_n
+            if self.attn_res is not None and bs is not None:
+                if (offset + 1) % bsize == 0 or (i + 1) == end:
+                    x = self.attn_res[ar_idx](x, bs)
+                    bs.append(x)
+                    ar_idx += 1
+        return x, ar_idx
+
+    def prefill_cache(
+        self, tok_ids: torch.Tensor, cache: BioHybridCache, zero_stp: bool = False
+    ) -> torch.Tensor:
+        """Exact parallel prompt prefill populating BioHybridCache. Returns last-token logits [B, 1, V]."""
+        T = tok_ids.size(1)
+        assert cache.pos == 0, f"prefill_cache requires empty cache (pos=0), got {cache.pos}"
+        assert T <= self.config.max_seq_len, f"prompt length {T} exceeds max_seq_len {self.config.max_seq_len}"
+        x = self.emb(tok_ids)
+        if x.is_cuda and torch.is_autocast_enabled():
+            x = x.to(torch.get_autocast_dtype("cuda"))
+        if self.factorized:
+            x = self.emb_up(x)
+        if not self.is_looped:
+            for i, blk in enumerate(self.blocks):
+                if i in self.ca3_set:
+                    x, hf_n, hs_n = blk.prefill(x, cache.ca3_k[i], cache.ca3_v[i])
+                else:
+                    x, s_n, hf_n, hs_n = blk.prefill(x, zero_stp=zero_stp)
+                    cache.stp_S[i] = s_n
+                cache.scan_hf[i] = hf_n
+                cache.scan_hs[i] = hs_n
+        else:
+            bs: Optional[List[torch.Tensor]] = [] if self.attn_res is not None else None
+            ar_idx = 0
+            x, ar_idx = self._prefill_segment(0, self.config.loop_start, 0, x, cache, zero_stp, bs, ar_idx)
+            for p in range(self.config.loop_passes):
+                if p > 0 and self.kan_bridge is not None:
+                    x = self.kan_bridge(x, pass_idx=p - 1)
+                x, ar_idx = self._prefill_segment(
+                    self.config.loop_start, self.config.loop_end, p, x, cache, zero_stp, bs, ar_idx
+                )
+            x, ar_idx = self._prefill_segment(
+                self.config.loop_end, self.config.n_layers, 0, x, cache, zero_stp, bs, ar_idx
+            )
+        cache.pos = T
+        h = self.norm_f(x[:, -1:, :])
+        if self.factorized:
+            h = self.head_dn(h)
+        return self._proj_head(h)
+
     def forward_step(
         self, tok_ids_1: torch.Tensor, cache: BioHybridCache, zero_stp: bool = False
     ) -> torch.Tensor:
@@ -908,9 +1052,7 @@ class BioHybridForCausalLM(nn.Module):
         ids = input_ids.clone()
         cache = self.init_cache(ids.size(0), device=ids.device, dtype=self.emb.weight.dtype) if use_cache else None
         if cache is not None:
-            logits = None
-            for t in range(ids.size(1)):
-                logits = self.forward_step(ids[:, t : t + 1], cache, zero_stp=zero_stp)[:, -1, :].float()
+            logits = self.prefill_cache(ids, cache, zero_stp=zero_stp)[:, -1, :].float()
         for step_i in range(max_new_tokens):
             if cache is None:
                 ctx = ids[:, -self.config.max_seq_len :]
