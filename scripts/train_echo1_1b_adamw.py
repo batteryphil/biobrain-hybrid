@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from biobrain_hybrid import BioHybridConfig, BioHybridForCausalLM
+from biobrain_hybrid import BioHybridConfig, BioHybridForCausalLM, Echo2Config, Echo2ForCausalLM
 from biobrain_hybrid.infinite_stream import (
     DEFAULT_INFINITE_POOLS,
     HFStreamSpec,
@@ -226,7 +226,8 @@ def run_validation(
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Train Echo-1 1B (`loop_1b`) with pure fused AdamW + infinite HF streaming")
+    p = argparse.ArgumentParser(description="Train Echo-1/Echo-2 1B with pure fused AdamW + infinite HF streaming")
+    p.add_argument("--arch", type=str, default="echo1", choices=["echo1", "echo2"], help="Architecture: echo1 (loop_1b) or echo2 (etz_1b)")
     p.add_argument("--preset", type=str, default="loop_1b")
     p.add_argument("--tokenizer", type=str, default="HuggingFaceTB/SmolLM2-135M")
     p.add_argument("--out-dir", type=str, required=True, help="Output & checkpoint directory (e.g. /content/drive/MyDrive/echo1_1b)")
@@ -295,11 +296,19 @@ def run_training(
         eos_id = int(tok.eos_token_id if tok.eos_token_id is not None else 0)
         encode_fn = lambda s: tok.encode(s, add_special_tokens=False)
 
-    cfg = cfg_override if cfg_override is not None else BioHybridConfig.from_preset(args.preset)
+    if cfg_override is not None:
+        cfg = cfg_override
+    elif args.arch == "echo2":
+        cfg = Echo2Config.from_preset(args.preset)
+    else:
+        cfg = BioHybridConfig.from_preset(args.preset)
     cfg.max_seq_len = max(cfg.max_seq_len, args.seq_len)
     cfg.to_json(out_dir / "config.json")
 
-    model = BioHybridForCausalLM(cfg).to(device=device, dtype=torch.float32)
+    if args.arch == "echo2":
+        model = Echo2ForCausalLM(cfg).to(device=device, dtype=torch.float32)
+    else:
+        model = BioHybridForCausalLM(cfg).to(device=device, dtype=torch.float32)
     raw_model = model
     if args.compile and device.type == "cuda":
         model = torch.compile(model)
@@ -398,8 +407,9 @@ def run_training(
         "device": str(device),
     }
     (out_dir / "run_meta.json").write_text(json.dumps(run_meta, indent=2))
+    banner_tag = "Echo-2 AdamW" if args.arch == "echo2" else "Echo-1 AdamW"
     print(
-        f"[Echo-1 AdamW] preset={args.preset} | params={p_counts['total']/1e6:.2f}M (body={p_counts['body']/1e6:.2f}M) | "
+        f"[{banner_tag}] preset={args.preset} | params={p_counts['total']/1e6:.2f}M (body={p_counts['body']/1e6:.2f}M) | "
         f"kv={kv_kb:.1f} KB/tok | tok/step={toks_per_step:,} | ckpt_mode={args.checkpoint_mode} | device={device}",
         flush=True,
     )

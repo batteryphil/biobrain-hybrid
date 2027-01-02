@@ -36,6 +36,8 @@ from transformers import AutoTokenizer
 from biobrain_hybrid import (
     BioHybridConfig,
     BioHybridForCausalLM,
+    Echo2Config,
+    Echo2ForCausalLM,
     VanillaTransformerConfig,
     VanillaTransformerForCausalLM,
 )
@@ -410,7 +412,7 @@ def main() -> None:
     p.add_argument("--hf-repo", type=str, default="batteryphil/BioBrain-Hybrid-50M-1B")
     p.add_argument("--ckpt", type=str, default=None, help="Local model.pt path (overrides --hf-repo)")
     p.add_argument("--config", type=str, default=None, help="Optional config.json path (overrides --preset)")
-    p.add_argument("--arch", type=str, default="biobrain", choices=["biobrain", "vanilla"])
+    p.add_argument("--arch", type=str, default="biobrain", choices=["biobrain", "vanilla", "echo2"])
     p.add_argument("--preset", type=str, default="50m")
     p.add_argument("--loop-passes", type=int, default=None, help="Override cfg.loop_passes (e.g. 1 vs 2 ablation)")
     p.add_argument("--max-len", type=int, default=None, help="Cap evaluation sequence length (<= cfg.max_seq_len)")
@@ -444,6 +446,8 @@ def main() -> None:
         ckpt_path = Path(args.ckpt)
         if args.arch == "vanilla":
             cfg = VanillaTransformerConfig.from_json(args.config) if args.config else VanillaTransformerConfig.from_preset(args.preset)
+        elif args.arch == "echo2":
+            cfg = Echo2Config.from_json(args.config) if args.config else Echo2Config.from_preset(args.preset)
         else:
             cfg = BioHybridConfig.from_json(args.config) if args.config else BioHybridConfig.from_preset(args.preset)
         label = args.label or ckpt_path.stem
@@ -459,6 +463,8 @@ def main() -> None:
     model_dtype = torch.bfloat16 if (device.type == "cuda" and args.dtype == "bf16") else torch.float32
     if args.arch == "vanilla":
         model = VanillaTransformerForCausalLM(cfg).to(device=device, dtype=model_dtype)
+    elif args.arch == "echo2":
+        model = Echo2ForCausalLM(cfg).to(device=device, dtype=model_dtype)
     else:
         model = BioHybridForCausalLM(cfg).to(device=device, dtype=model_dtype)
     sd = torch.load(ckpt_path, map_location="cpu", weights_only=True)

@@ -334,6 +334,8 @@ def main() -> None:
     p.add_argument("--eval-every", type=int, default=500)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--eval-only", action="store_true", help="Skip training and run Stage 3 eval+autopsy on saved ckpts")
+    p.add_argument("--only", type=str, default="both", choices=["both", "echo1", "echo2"])
+    p.add_argument("--out-tag", type=str, default="echo2", help="Tag prefix for echo2 checkpoint & report")
     args = p.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -359,48 +361,52 @@ def main() -> None:
     report: Dict[str, Any] = {"args": vars(args), "runs": {}, "evals": {}}
 
     # Run 1: Echo-1 loop_150m
-    torch.manual_seed(args.seed)
-    m1 = BioHybridForCausalLM(BioHybridConfig.from_preset("loop_150m"))
-    if args.eval_only:
-        sd1 = torch.load(out_dir / "echo1_150m_bf16.pt", map_location="cpu", weights_only=True)
-        m1.load_state_dict(sd1, strict=True)
-        del sd1
-        m1 = m1.to(device=device, dtype=torch.bfloat16)
-    else:
-        report["runs"]["echo1"] = train_one(
-            "echo1_150m", m1, False, pools, val_fw, val_fm, out_dir,
-            steps=args.steps, B=args.batch_size, T=args.seq_len, ga=args.grad_accum,
-            lr_max=args.lr_max, lr_min=args.lr_min, warmup=args.warmup,
-            eval_every=args.eval_every, seed=args.seed, jepa_lam=0.025, jepa_start=300, jepa_warmup=200,
-        )
-        m1 = m1.to(dtype=torch.bfloat16)
-    report["evals"]["echo1"] = eval_benchmarks_inline(m1, tok, device, "echo1_150m")
-    del m1
-    torch.cuda.empty_cache()
+    if args.only in ("both", "echo1"):
+        torch.manual_seed(args.seed)
+        m1 = BioHybridForCausalLM(BioHybridConfig.from_preset("loop_150m"))
+        if args.eval_only:
+            sd1 = torch.load(out_dir / "echo1_150m_bf16.pt", map_location="cpu", weights_only=True)
+            m1.load_state_dict(sd1, strict=True)
+            del sd1
+            m1 = m1.to(device=device, dtype=torch.bfloat16)
+        else:
+            report["runs"]["echo1"] = train_one(
+                "echo1_150m", m1, False, pools, val_fw, val_fm, out_dir,
+                steps=args.steps, B=args.batch_size, T=args.seq_len, ga=args.grad_accum,
+                lr_max=args.lr_max, lr_min=args.lr_min, warmup=args.warmup,
+                eval_every=args.eval_every, seed=args.seed, jepa_lam=0.025, jepa_start=300, jepa_warmup=200,
+            )
+            m1 = m1.to(dtype=torch.bfloat16)
+        report["evals"]["echo1"] = eval_benchmarks_inline(m1, tok, device, "echo1_150m")
+        del m1
+        torch.cuda.empty_cache()
 
     # Run 2: Echo-2 etz_150m (bit-identical batch stream!)
-    torch.manual_seed(args.seed)
-    m2 = Echo2ForCausalLM(Echo2Config.from_preset("etz_150m"))
-    if args.eval_only:
-        sd2 = torch.load(out_dir / "echo2_150m_bf16.pt", map_location="cpu", weights_only=True)
-        m2.load_state_dict(sd2, strict=True)
-        del sd2
-        m2 = m2.to(device=device, dtype=torch.bfloat16)
-    else:
-        report["runs"]["echo2"] = train_one(
-            "echo2_150m", m2, True, pools, val_fw, val_fm, out_dir,
-            steps=args.steps, B=args.batch_size, T=args.seq_len, ga=args.grad_accum,
-            lr_max=args.lr_max, lr_min=args.lr_min, warmup=args.warmup,
-            eval_every=args.eval_every, seed=args.seed, jepa_lam=0.025, jepa_start=300, jepa_warmup=200,
-        )
-        m2 = m2.to(dtype=torch.bfloat16)
-    report["evals"]["echo2"] = eval_benchmarks_inline(m2, tok, device, "echo2_150m")
-    print("\n=== Stage 3: Echo-2 Autopsy (Causal Lesions + 22 Tree Paths) ===", flush=True)
-    report["echo2_autopsy"] = run_echo2_autopsy(m2, val_fw, val_fm, tok, device)
-    del m2
-    torch.cuda.empty_cache()
+    if args.only in ("both", "echo2"):
+        tag2 = f"{args.out_tag}_150m"
+        torch.manual_seed(args.seed)
+        m2 = Echo2ForCausalLM(Echo2Config.from_preset("etz_150m"))
+        if args.eval_only:
+            sd2 = torch.load(out_dir / f"{tag2}_bf16.pt", map_location="cpu", weights_only=True)
+            m2.load_state_dict(sd2, strict=True)
+            del sd2
+            m2 = m2.to(device=device, dtype=torch.bfloat16)
+        else:
+            report["runs"][args.out_tag] = train_one(
+                tag2, m2, True, pools, val_fw, val_fm, out_dir,
+                steps=args.steps, B=args.batch_size, T=args.seq_len, ga=args.grad_accum,
+                lr_max=args.lr_max, lr_min=args.lr_min, warmup=args.warmup,
+                eval_every=args.eval_every, seed=args.seed, jepa_lam=0.025, jepa_start=300, jepa_warmup=200,
+            )
+            m2 = m2.to(dtype=torch.bfloat16)
+        report["evals"][args.out_tag] = eval_benchmarks_inline(m2, tok, device, tag2)
+        print(f"\n=== Stage 3: {tag2} Autopsy (Causal Lesions + 22 Tree Paths) ===", flush=True)
+        report[f"{args.out_tag}_autopsy"] = run_echo2_autopsy(m2, val_fw, val_fm, tok, device)
+        del m2
+        torch.cuda.empty_cache()
 
-    out_path = out_dir / "bakeoff_report.json"
+    rname = "bakeoff_report.json" if args.only == "both" else f"bakeoff_{args.out_tag}_report.json"
+    out_path = out_dir / rname
     out_path.write_text(json.dumps(report, indent=2))
     print(f"\n[Bakeoff] DONE -> {out_path}", flush=True)
 

@@ -15,7 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from biobrain_hybrid import BioHybridConfig, BioHybridForCausalLM, Echo2Config, Echo2ForCausalLM
+from biobrain_hybrid import BioHybridConfig, BioHybridForCausalLM, Echo2Config, Echo2ForCausalLM, Echo2StaticDecoder
 
 
 def _sync() -> None:
@@ -184,6 +184,60 @@ def bench_decode_compiled_echo2(model: Echo2ForCausalLM, ctx: int, gen_n: int = 
     return {"error": last_err}
 
 
+@torch.no_grad()
+def bench_decode_static_echo2(model: Echo2ForCausalLM, ctx: int, gen_n: int = 64) -> Dict[str, Any]:
+    device = torch.device("cuda")
+    model.eval()
+    clen = ctx + gen_n + 4
+    prompt = torch.randint(0, model.config.vocab_size, (1, ctx), device=device)
+
+    # First verify eager parity vs model.generate on a short prefix
+    ref = model.generate(prompt[:, :16], max_new_tokens=8, temperature=0.0, eos_token_id=None)[:, 16:]
+
+    results: Dict[str, Any] = {"ctx": ctx, "gen_n": gen_n}
+    is_rocm = getattr(torch.version, "hip", None) is not None
+    combos = (
+        (("compiled_static", False, True),)
+        if is_rocm
+        else (
+            ("cudagraph_eager", True, False),
+            ("compiled_static", False, True),
+            ("compiled_cudagraph", True, True),
+        )
+    )
+    for label, use_graph, use_compile in combos:
+        try:
+            torch.compiler.reset()
+            _reset_peak()
+            dec = Echo2StaticDecoder(model, batch_size=1, max_cache_len=clen, device=device, dtype=torch.bfloat16)
+            mode = dec.compile(use_cudagraph=use_graph, use_torch_compile=use_compile)
+            # Parity check on same 16-tok prefix
+            dec.prefill(prompt[:, :16])
+            got = dec.decode(8)
+            exact_match = bool(torch.equal(got, ref))
+            # Timed decode
+            dec.prefill(prompt)
+            _sync()
+            t0 = time.perf_counter()
+            _ = dec.decode(gen_n)
+            _sync()
+            dt = time.perf_counter() - t0
+            results[label] = {
+                "mode": mode,
+                "tok_s": round(gen_n / dt, 2),
+                "ms_per_tok": round(dt * 1000.0 / gen_n, 2),
+                "peak_vram_gb": _peak_gb(),
+                "exact_match_ref": exact_match,
+            }
+            print(f"  [StaticDecoder {label:18s} ctx={ctx:4d}] {gen_n / dt:7.2f} tok/s ({dt * 1000 / gen_n:5.2f} ms/tok) | mode={mode} | match={exact_match} | vram={_peak_gb():.2f} GB", flush=True)
+            del dec
+            torch.cuda.empty_cache()
+        except Exception as e:
+            results[label] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
+            print(f"  [StaticDecoder {label:18s}] ERROR: {results[label]['error']}", flush=True)
+    return results
+
+
 def run_one(name: str, builder, is_echo2: bool, train_B: int, train_T: int, train_ckpt: str, prefill_T: int, decode_ctx: int, train_dtype=torch.float32) -> Dict[str, Any]:
     print(f"\n=== {name} ===", flush=True)
     device = torch.device("cuda")
@@ -204,8 +258,9 @@ def run_one(name: str, builder, is_echo2: bool, train_B: int, train_T: int, trai
     res["decode_eager"] = bench_decode_eager(model, decode_ctx, 64)
     print(f"  decode_eager: {res['decode_eager']}", flush=True)
     if is_echo2:
-        res["decode_compiled"] = bench_decode_compiled_echo2(model, decode_ctx, 64)
-        print(f"  decode_compiled: {res['decode_compiled']}", flush=True)
+        long_ctx = min(2048, model.config.max_seq_len - 128)
+        res["decode_static_ctx256"] = bench_decode_static_echo2(model, 256, 64)
+        res["decode_static_long"] = bench_decode_static_echo2(model, long_ctx, 64)
 
     del model
     torch.cuda.empty_cache()
@@ -221,16 +276,14 @@ def main() -> None:
         "models": [],
     }
     specs = [
-        ("echo1_loop_150m", lambda: BioHybridForCausalLM(BioHybridConfig.from_preset("loop_150m")), False, 4, 1024, "none", 1024, 256, torch.float32),
-        ("echo2_etz_150m", lambda: Echo2ForCausalLM(Echo2Config.from_preset("etz_150m")), True, 4, 1024, "none", 1024, 256, torch.float32),
-        ("echo1_loop_1b", lambda: BioHybridForCausalLM(BioHybridConfig.from_preset("loop_1b")), False, 2, 1024, "block", 2048, 256, torch.bfloat16),
-        ("echo2_etz_1b", lambda: Echo2ForCausalLM(Echo2Config.from_preset("etz_1b")), True, 2, 1024, "block", 2048, 256, torch.bfloat16),
+        ("echo2_v21_etz_150m", lambda: Echo2ForCausalLM(Echo2Config.from_preset("etz_150m")), True, 4, 1024, "none", 1024, 256, torch.float32),
+        ("echo2_v21_etz_1b", lambda: Echo2ForCausalLM(Echo2Config.from_preset("etz_1b")), True, 2, 1024, "block", 2048, 256, torch.bfloat16),
     ]
     for spec in specs:
         results["models"].append(run_one(*spec))
-    out_path = out_dir / "speed_shootout.json"
+    out_path = out_dir / "speed_shootout_v21.json"
     out_path.write_text(json.dumps(results, indent=2))
-    print(f"\n[Shootout] Saved {out_path}", flush=True)
+    print(f"\n[Shootout v2.1] Saved {out_path}", flush=True)
 
 
 if __name__ == "__main__":

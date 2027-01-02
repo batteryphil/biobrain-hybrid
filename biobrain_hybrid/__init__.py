@@ -8,7 +8,7 @@ from .kernels import (
     fused_swiglu,
     verify_and_bench_kernels,
 )
-from .echo2 import Echo2Cache, Echo2Config, Echo2ForCausalLM
+from .echo2 import Echo2Cache, Echo2Config, Echo2ForCausalLM, Echo2StaticDecoder
 from .jepa import HybridJEPAPredictor, JEPAConfig, representation_metrics
 from .live_weights import BioBrainLiveSession, exact_mcnemar_p
 from .loop_bridge import BlockAttnRes, FastKANRecurrenceBridge
@@ -29,6 +29,7 @@ __all__ = [
     "Echo2Cache",
     "Echo2Config",
     "Echo2ForCausalLM",
+    "Echo2StaticDecoder",
     "FastKANRecurrenceBridge",
     "HybridJEPAPredictor",
     "JEPAConfig",

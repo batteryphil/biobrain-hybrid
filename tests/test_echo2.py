@@ -11,7 +11,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from biobrain_hybrid import Echo2Config, Echo2ForCausalLM
+from biobrain_hybrid import Echo2Config, Echo2ForCausalLM, Echo2StaticDecoder
 
 
 def test_echo2_presets_params_and_kv() -> None:
@@ -19,14 +19,14 @@ def test_echo2_presets_params_and_kv() -> None:
     p150 = m150.count_params()["total"] / 1e6
     kv150 = m150.kv_cache_bytes_per_tok_bf16() / 1024.0
     assert 145.0 <= p150 <= 155.0, f"etz_150m params out of band: {p150:.2f}M"
-    assert abs(kv150 - 4.0) < 1e-6, f"etz_150m kv expected 4.0 KB/tok, got {kv150}"
+    assert abs(kv150 - 5.0) < 1e-6, f"etz_150m kv expected 5.0 KB/tok, got {kv150}"
 
     c1b = Echo2Config.from_preset("etz_1b")
     m1b = Echo2ForCausalLM(c1b)
     p1b = m1b.count_params()["total"] / 1e6
     kv1b = m1b.kv_cache_bytes_per_tok_bf16() / 1024.0
     assert 960.0 <= p1b <= 1050.0, f"etz_1b params out of band: {p1b:.2f}M"
-    assert abs(kv1b - 8.0) < 1e-6, f"etz_1b kv expected 8.0 KB/tok, got {kv1b}"
+    assert abs(kv1b - 10.0) < 1e-6, f"etz_1b kv expected 10.0 KB/tok, got {kv1b}"
 
 
 def test_echo2_22_paths_and_grad_flow() -> None:
@@ -56,7 +56,7 @@ def test_echo2_22_paths_and_grad_flow() -> None:
     loss.backward()
 
     # Every major node must receive finite non-None gradients
-    for mod_name in ("keter_ffn", "daat", "chokhmah", "binah", "chesed", "gevurah", "tiferet_bridge", "tiferet_ffn", "netzach", "hod", "yesod_ffn"):
+    for mod_name in ("keter_ffn", "daat", "chokhmah", "binah", "chesed", "gevurah", "tiferet_bridge", "tiferet_ffn", "netzach", "hod", "yesod"):
         mod = getattr(m, mod_name)
         grads = [p.grad for p in mod.parameters() if p.grad is not None]
         assert grads, f"{mod_name} received zero gradients"
@@ -100,3 +100,15 @@ def test_echo2_prefill_cache_matches_serial_forward_step() -> None:
             assert c_par.pos == c_ser.pos
             for i, (ls, lp) in enumerate(zip(ser_logits, par_logits)):
                 torch.testing.assert_close(lp, ls, atol=1e-4, rtol=1e-4, msg=f"{name} step {i}")
+
+
+def test_echo2_static_decoder_matches_generate() -> None:
+    torch.manual_seed(13)
+    cfg = Echo2Config.from_preset("etz_tiny")
+    m = Echo2ForCausalLM(cfg).eval()
+    prompt = torch.randint(0, 256, (1, 9))
+    ref = m.generate(prompt, max_new_tokens=8, temperature=0.0, eos_token_id=None)[:, 9:]
+    dec = Echo2StaticDecoder(m, batch_size=1, max_cache_len=32)
+    dec.prefill(prompt)
+    got = dec.decode(8)
+    assert torch.equal(got, ref), f"Static decoder mismatch: {got.tolist()} vs {ref.tolist()}"

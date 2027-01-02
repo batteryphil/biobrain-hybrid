@@ -47,8 +47,8 @@ class Echo2Config:
     kv_heads_ca3: int = 4
     stp_heads: int = 20
     stp_dk: int = 32
-    ffn_hidden: int = 4736
-    ffn_core: int = 5248
+    ffn_hidden: int = 4608
+    ffn_core: int = 5120
     daat_rank: int = 192
     bridge_rank: int = 192
     bridge_grid: int = 8
@@ -58,6 +58,10 @@ class Echo2Config:
     ce_chunk_toks: int = 2048
     logit_softcap: float = 30.0
     norm_eps: float = 1e-6
+
+    @property
+    def emb_dim(self) -> int:
+        return self.d_model
 
     def to_json(self, path: str | Path) -> None:
         p = Path(path)
@@ -82,8 +86,8 @@ class Echo2Config:
                 kv_heads_ca3=4,
                 stp_heads=48,
                 stp_dk=32,
-                ffn_hidden=11136,
-                ffn_core=12288,
+                ffn_hidden=10880,
+                ffn_core=11904,
                 daat_rank=512,
                 bridge_rank=512,
                 bridge_grid=8,
@@ -285,11 +289,9 @@ class FusedCA3Attention(nn.Module):
         sin = self.sin_cached[:, :, :T, :].to(q.dtype)
         q = _apply_rope(q, cos, sin)
         k = _apply_rope(k, cos, sin)
-        if self.kv_heads != self.n_heads:
-            rep = self.n_heads // self.kv_heads
-            k = k.repeat_interleave(rep, dim=1)
-            v = v.repeat_interleave(rep, dim=1)
-        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        y = F.scaled_dot_product_attention(
+            q, k, v, is_causal=True, enable_gqa=(self.kv_heads != self.n_heads)
+        )
         return self.out(y.transpose(1, 2).contiguous().view(B, T, D))
 
     def prefill(
@@ -310,13 +312,9 @@ class FusedCA3Attention(nn.Module):
         k = _apply_rope(k, cos, sin)
         k_buf[:, :, :T, :] = k.to(k_buf.dtype)
         v_buf[:, :, :T, :] = v.to(v_buf.dtype)
-        if self.kv_heads != self.n_heads:
-            rep = self.n_heads // self.kv_heads
-            k_exp = k.repeat_interleave(rep, dim=1)
-            v_exp = v.repeat_interleave(rep, dim=1)
-        else:
-            k_exp, v_exp = k, v
-        y = F.scaled_dot_product_attention(q, k_exp, v_exp, is_causal=True)
+        y = F.scaled_dot_product_attention(
+            q, k, v, is_causal=True, enable_gqa=(self.kv_heads != self.n_heads)
+        )
         return self.out(y.transpose(1, 2).contiguous().view(B, T, D))
 
     def step(
@@ -343,13 +341,14 @@ class FusedCA3Attention(nn.Module):
         k = _apply_rope(k, cos, sin)
         k_buf.index_copy_(2, pos_t, k.to(k_buf.dtype))
         v_buf.index_copy_(2, pos_t, v.to(v_buf.dtype))
-        if self.kv_heads != self.n_heads:
-            rep = self.n_heads // self.kv_heads
-            k_exp = k_buf.repeat_interleave(rep, dim=1)
-            v_exp = v_buf.repeat_interleave(rep, dim=1)
-        else:
-            k_exp, v_exp = k_buf, v_buf
-        y = F.scaled_dot_product_attention(q, k_exp, v_exp, attn_mask=attn_mask, is_causal=False)
+        y = F.scaled_dot_product_attention(
+            q,
+            k_buf,
+            v_buf,
+            attn_mask=attn_mask,
+            is_causal=False,
+            enable_gqa=(self.kv_heads != self.n_heads),
+        )
         return self.out(y.transpose(1, 2).contiguous().view(B, 1, D))
 
 
@@ -523,19 +522,23 @@ class TreePathRouter(nn.Module):
 
 
 class CrossPillarExchange(nn.Module):
-    """Symmetric lightweight horizontal path (e.g. chokhmah<->binah, chesed<->gevurah, netzach<->hod)."""
+    """Per-channel gated symmetric horizontal path with RMS-normalized delta (zero extra GEMMs)."""
 
-    def __init__(self, name: str, d_model: int):
+    def __init__(self, name: str, d_model: int, eps: float = 1e-6):
         super().__init__()
         self.name = name
-        self.gate_logit = nn.Parameter(torch.tensor(-1.5))  # starts gentle (~0.18)
+        self.norm_r = RMSNorm(d_model, eps=eps)
+        self.norm_l = RMSNorm(d_model, eps=eps)
+        self.gate_logit = nn.Parameter(torch.full((d_model,), -0.4))  # ~0.40 init
 
     def forward(self, right: torch.Tensor, left: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         g = torch.sigmoid(self.gate_logit.float()).to(right.dtype)
-        return right + g * (left - right), left + g * (right - left)
+        r_out = right + g * self.norm_l(left - right)
+        l_out = left + g * self.norm_r(right - left)
+        return r_out, l_out
 
     def weight(self) -> float:
-        return round(float(torch.sigmoid(self.gate_logit.float()).item()), 4)
+        return round(float(torch.sigmoid(self.gate_logit.float()).mean().item()), 4)
 
 
 @dataclass
@@ -557,6 +560,7 @@ class Echo2ForCausalLM(nn.Module):
     def __init__(self, config: Echo2Config):
         super().__init__()
         self.config = config
+        self.factorized = False
         d = config.d_model
         eps = config.norm_eps
 
@@ -590,8 +594,8 @@ class Echo2ForCausalLM(nn.Module):
         self.hod = LeftPillarNode(config)
         self.path_netzach_hod = CrossPillarExchange("netzach<->hod", d)
 
-        # Tier 4: Yesod -> Malkuth
-        self.yesod_ffn = FusedSwiGLU(d, config.ffn_hidden, eps=eps)
+        # Tier 4: Yesod (CA3 Consolidation) -> Malkuth
+        self.yesod = LeftPillarNode(config)
         self.norm_f = RMSNorm(d, eps=eps)
 
         if not config.tied_embeddings:
@@ -619,14 +623,15 @@ class Echo2ForCausalLM(nn.Module):
         self.router_malkuth = TreePathRouter(
             ("yesod->malkuth", "netzach->malkuth", "hod->malkuth"),
             d,
-            init_logits=[0.8, 0.0, 0.0],
+            init_logits=[2.0, -0.5, -0.5],
         )
         # Direct Keter -> Chokhmah / Binah scalar gains (2 of the 22 paths)
         self.keter_to_chokhmah_gain = nn.Parameter(torch.ones(1))
         self.keter_to_binah_gain = nn.Parameter(torch.ones(1))
-        # Da'at injection into Tier 1 & Tier 2
+        # Da'at injection into Tier 1, Tiferet (Tier 2), and Yesod
         self.daat_t1_gain = nn.Parameter(torch.tensor(0.5))
         self.daat_t2_gain = nn.Parameter(torch.tensor(0.25))
+        self.daat_tiferet_gain = nn.Parameter(torch.tensor(0.25))
         # Feedback strength when looping back into Chesed/Gevurah on pass p > 0
         self.feedback_gain = nn.Parameter(torch.tensor(0.5))
 
@@ -682,7 +687,7 @@ class Echo2ForCausalLM(nn.Module):
         return {"total": total, "vocab": vocab, "body": total - vocab}
 
     def _ca3_slots(self) -> List[Tuple[str, int]]:
-        slots: List[Tuple[str, int]] = [("binah", 0), ("hod", 0)]
+        slots: List[Tuple[str, int]] = [("binah", 0), ("hod", 0), ("yesod", 0)]
         for p in range(self.config.loop_passes):
             slots.append(("gevurah", p))
         return slots
@@ -755,7 +760,7 @@ class Echo2ForCausalLM(nn.Module):
             chesed = self._maybe_ckpt(lambda t: self.chesed(t, zero_stp=zero_stp), ch_in, ckpt=ckpt)
             gevurah = self._maybe_ckpt(lambda t: self.gevurah(t, zero_ca3=zero_ca3), gv_in, ckpt=ckpt)
             chesed, gevurah = self.path_chesed_gevurah(chesed, gevurah)
-            tif_in = self.router_tiferet((keter, chokhmah, binah, chesed, gevurah))
+            tif_in = self.router_tiferet((keter, chokhmah, binah, chesed, gevurah)) + self.daat_tiferet_gain.to(keter.dtype) * gist
             tiferet = tif_in + self._maybe_ckpt(self.tiferet_ffn, tif_in, ckpt=ckpt)
             if return_pass_hiddens:
                 pass_hiddens.append(tiferet)
@@ -769,9 +774,9 @@ class Echo2ForCausalLM(nn.Module):
         hod = self._maybe_ckpt(lambda t: self.hod(t, zero_ca3=zero_ca3), h_in, ckpt=ckpt)
         netzach, hod = self.path_netzach_hod(netzach, hod)
 
-        # Tier 4: Yesod -> Malkuth
+        # Tier 4: Yesod (CA3 Consolidation) -> Malkuth
         y_in = self.router_yesod((tiferet, netzach, hod)) + dt2
-        yesod = y_in + self._maybe_ckpt(self.yesod_ffn, y_in, ckpt=ckpt)
+        yesod = self._maybe_ckpt(lambda t: self.yesod(t, zero_ca3=zero_ca3), y_in, ckpt=ckpt)
         malkuth = self.router_malkuth((yesod, netzach, hod))
         h = self.norm_f(malkuth)
 
@@ -954,7 +959,7 @@ class Echo2ForCausalLM(nn.Module):
                 gv_in, cache.ca3_k[("gevurah", p)], cache.ca3_v[("gevurah", p)], zero_ca3=zero_ca3
             )
             chesed, gevurah = self.path_chesed_gevurah(chesed, gevurah)
-            tif_in = self.router_tiferet((keter, chokhmah, binah, chesed, gevurah))
+            tif_in = self.router_tiferet((keter, chokhmah, binah, chesed, gevurah)) + self.daat_tiferet_gain.to(keter.dtype) * gist
             tiferet = tif_in + self.tiferet_ffn(tif_in)
         assert tiferet is not None
 
@@ -969,7 +974,7 @@ class Echo2ForCausalLM(nn.Module):
         netzach, hod = self.path_netzach_hod(netzach, hod)
 
         y_in = self.router_yesod((tiferet, netzach, hod)) + dt2
-        yesod = y_in + self.yesod_ffn(y_in)
+        yesod = self.yesod.prefill(y_in, cache.ca3_k[("yesod", 0)], cache.ca3_v[("yesod", 0)], zero_ca3=zero_ca3)
         malkuth = self.router_malkuth((yesod, netzach, hod))
         cache.pos = T
         return self._proj_head(self.norm_f(malkuth[:, -1:, :]))
@@ -1028,10 +1033,10 @@ class Echo2ForCausalLM(nn.Module):
             )
             new_chesed_S.append(s_ch)
             gevurah = self.gevurah.step(
-                gv_in, ca3_ks[2 + p], ca3_vs[2 + p], pos_t, attn_mask, zero_ca3=zero_ca3
+                gv_in, ca3_ks[3 + p], ca3_vs[3 + p], pos_t, attn_mask, zero_ca3=zero_ca3
             )
             chesed, gevurah = self.path_chesed_gevurah(chesed, gevurah)
-            tif_in = self.router_tiferet((keter, chokhmah, binah, chesed, gevurah))
+            tif_in = self.router_tiferet((keter, chokhmah, binah, chesed, gevurah)) + self.daat_tiferet_gain.to(keter.dtype) * gist
             tiferet = tif_in + self.tiferet_ffn(tif_in)
         assert tiferet is not None
 
@@ -1044,7 +1049,7 @@ class Echo2ForCausalLM(nn.Module):
         netzach, hod = self.path_netzach_hod(netzach, hod)
 
         y_in = self.router_yesod((tiferet, netzach, hod)) + dt2
-        yesod = y_in + self.yesod_ffn(y_in)
+        yesod = self.yesod.step(y_in, ca3_ks[2], ca3_vs[2], pos_t, attn_mask, zero_ca3=zero_ca3)
         malkuth = self.router_malkuth((yesod, netzach, hod))
         logits = self._proj_head(self.norm_f(malkuth))
         return logits, dhf_n, dhs_n, [s_ck, s_nz, *new_chesed_S], [hf_ck, hf_nz], [hs_ck, hs_nz]
@@ -1117,3 +1122,176 @@ class Echo2ForCausalLM(nn.Module):
             if eos_token_id is not None and ids.size(0) == 1 and int(nxt.item()) == eos_token_id:
                 break
         return ids
+
+
+class Echo2StaticDecoder(nn.Module):
+    """Zero-allocation, zero-CPU-sync static-buffer decoder with torch.compile + CUDA/HIP Graph support."""
+
+    def __init__(
+        self,
+        model: Echo2ForCausalLM,
+        batch_size: int = 1,
+        max_cache_len: int = 2048,
+        device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None,
+    ):
+        super().__init__()
+        self.model = model
+        self.batch_size = int(batch_size)
+        self.max_cache_len = min(int(max_cache_len), model.config.max_seq_len)
+        dev = device if device is not None else model.emb.weight.device
+        dt = dtype if dtype is not None else model.emb.weight.dtype
+        self._dev = dev
+        self._dtype = dt
+        self._stp_slots = model._stp_slots()
+        self._ca3_slots = model._ca3_slots()
+        self._compiled_step = None
+        self._graph: Optional[torch.cuda.CUDAGraph] = None
+        self._mode: str = "eager"
+
+        cfg = model.config
+        hd = cfg.d_model // cfg.n_heads_ca3
+        self.register_buffer("daat_hf", torch.zeros(self.batch_size, cfg.daat_rank, device=dev, dtype=torch.float32), persistent=False)
+        self.register_buffer("daat_hs", torch.zeros(self.batch_size, cfg.daat_rank, device=dev, dtype=torch.float32), persistent=False)
+        for i in range(len(self._stp_slots)):
+            self.register_buffer(
+                f"stp_S_{i}",
+                torch.zeros(self.batch_size, cfg.stp_heads, cfg.stp_dk, cfg.stp_dk, device=dev, dtype=torch.float32),
+                persistent=False,
+            )
+        for i in range(2):
+            self.register_buffer(f"scan_hf_{i}", torch.zeros(self.batch_size, cfg.d_model, device=dev, dtype=torch.float32), persistent=False)
+            self.register_buffer(f"scan_hs_{i}", torch.zeros(self.batch_size, cfg.d_model, device=dev, dtype=torch.float32), persistent=False)
+        for i in range(len(self._ca3_slots)):
+            self.register_buffer(f"ca3_k_{i}", torch.zeros(self.batch_size, cfg.kv_heads_ca3, self.max_cache_len, hd, device=dev, dtype=dt), persistent=False)
+            self.register_buffer(f"ca3_v_{i}", torch.zeros(self.batch_size, cfg.kv_heads_ca3, self.max_cache_len, hd, device=dev, dtype=dt), persistent=False)
+
+        self.register_buffer("tok_buf", torch.zeros(self.batch_size, 1, device=dev, dtype=torch.long), persistent=False)
+        self.register_buffer("pos_buf", torch.zeros(1, device=dev, dtype=torch.long), persistent=False)
+        idx = torch.arange(self.max_cache_len, device=dev)
+        self.register_buffer("mask_table", idx.unsqueeze(0) >= idx.unsqueeze(1), persistent=False)  # [clen, clen] bool
+
+    def _step_once(self) -> None:
+        attn_mask = self.mask_table.index_select(0, self.pos_buf).view(1, 1, 1, self.max_cache_len)
+        stp_in = [getattr(self, f"stp_S_{i}") for i in range(len(self._stp_slots))]
+        hf_in = [self.scan_hf_0, self.scan_hf_1]
+        hs_in = [self.scan_hs_0, self.scan_hs_1]
+        k_in = [getattr(self, f"ca3_k_{i}") for i in range(len(self._ca3_slots))]
+        v_in = [getattr(self, f"ca3_v_{i}") for i in range(len(self._ca3_slots))]
+
+        logits, dhf_n, dhs_n, new_S, new_hf, new_hs = self.model.forward_step_static(
+            self.tok_buf,
+            self.pos_buf,
+            attn_mask,
+            self.daat_hf,
+            self.daat_hs,
+            stp_in,
+            hf_in,
+            hs_in,
+            k_in,
+            v_in,
+        )
+        self.daat_hf.copy_(dhf_n)
+        self.daat_hs.copy_(dhs_n)
+        for i, val in enumerate(new_S):
+            getattr(self, f"stp_S_{i}").copy_(val)
+        self.scan_hf_0.copy_(new_hf[0])
+        self.scan_hf_1.copy_(new_hf[1])
+        self.scan_hs_0.copy_(new_hs[0])
+        self.scan_hs_1.copy_(new_hs[1])
+        nxt = logits[:, -1:, :].float().argmax(dim=-1)
+        self.tok_buf.copy_(nxt)
+        self.pos_buf.add_(1)
+
+    @torch.no_grad()
+    def prefill(self, prompt_ids: torch.Tensor) -> torch.Tensor:
+        """Prefill static buffers via exact parallel prefill_cache(). Returns first greedy token [B, 1]."""
+        assert prompt_ids.size(0) == self.batch_size
+        assert prompt_ids.size(1) < self.max_cache_len, (
+            f"prompt_len={prompt_ids.size(1)} must be < max_cache_len={self.max_cache_len} to leave decode room"
+        )
+        cache = self.model.init_cache(
+            self.batch_size, max_cache_len=self.max_cache_len, device=self._dev, dtype=self._dtype
+        )
+        with (torch.amp.autocast("cuda", dtype=torch.bfloat16) if self._dev.type == "cuda" and self._dtype == torch.bfloat16 else torch.no_grad()):
+            logits = self.model.prefill_cache(prompt_ids, cache)
+        self.daat_hf.copy_(cache.daat_hf)
+        self.daat_hs.copy_(cache.daat_hs)
+        for i, s in enumerate(self._stp_slots):
+            getattr(self, f"stp_S_{i}").copy_(cache.stp_S[s])
+        self.scan_hf_0.copy_(cache.scan_hf["chokhmah"])
+        self.scan_hf_1.copy_(cache.scan_hf["netzach"])
+        self.scan_hs_0.copy_(cache.scan_hs["chokhmah"])
+        self.scan_hs_1.copy_(cache.scan_hs["netzach"])
+        for i, s in enumerate(self._ca3_slots):
+            getattr(self, f"ca3_k_{i}").copy_(cache.ca3_k[s])
+            getattr(self, f"ca3_v_{i}").copy_(cache.ca3_v[s])
+        nxt = logits[:, -1:, :].float().argmax(dim=-1)
+        self.tok_buf.copy_(nxt)
+        self.pos_buf.fill_(prompt_ids.size(1))
+        return nxt.clone()
+
+    @torch.no_grad()
+    def compile(self, use_cudagraph: bool = True, use_torch_compile: bool = True) -> str:
+        """Prepare fastest single-token decode engine; returns active mode string."""
+        self.model.eval()
+        self._graph = None
+        self._compiled_step = None
+        if self._dev.type != "cuda":
+            self._mode = "eager_cpu"
+            return self._mode
+
+        step_fn = self._step_once
+        if use_torch_compile:
+            try:
+                step_fn = torch.compile(self._step_once, mode="default", fullgraph=False)
+                self._compiled_step = step_fn
+            except Exception:
+                self._compiled_step = None
+                step_fn = self._step_once
+
+        # Warmup on safe dummy position near start of buffer
+        saved_pos = self.pos_buf.clone()
+        saved_tok = self.tok_buf.clone()
+        self.pos_buf.fill_(1)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16) if self._dtype == torch.bfloat16 else torch.no_grad():
+            for _ in range(3):
+                step_fn()
+            torch.cuda.synchronize(self._dev)
+
+            if use_cudagraph and getattr(torch.version, "hip", None) is None:
+                try:
+                    self.pos_buf.fill_(1)
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g):
+                        step_fn()
+                    torch.cuda.synchronize(self._dev)
+                    self._graph = g
+                    self._mode = "compiled+cudagraph" if self._compiled_step is not None else "cudagraph"
+                    self.pos_buf.copy_(saved_pos)
+                    self.tok_buf.copy_(saved_tok)
+                    return self._mode
+                except Exception:
+                    self._graph = None
+
+        self.pos_buf.copy_(saved_pos)
+        self.tok_buf.copy_(saved_tok)
+        self._mode = "compiled" if self._compiled_step is not None else "eager"
+        return self._mode
+
+    @torch.no_grad()
+    def decode(self, n_tokens: int) -> torch.Tensor:
+        """Generate n_tokens total (first token already produced by prefill())."""
+        out = torch.empty(self.batch_size, n_tokens, device=self._dev, dtype=torch.long)
+        if n_tokens <= 0:
+            return out
+        out[:, 0:1] = self.tok_buf
+        step_fn = self._compiled_step if self._compiled_step is not None else self._step_once
+        with (torch.amp.autocast("cuda", dtype=torch.bfloat16) if self._dev.type == "cuda" and self._dtype == torch.bfloat16 else torch.no_grad()):
+            for i in range(1, n_tokens):
+                if self._graph is not None:
+                    self._graph.replay()
+                else:
+                    step_fn()
+                out[:, i : i + 1] = self.tok_buf
+        return out
