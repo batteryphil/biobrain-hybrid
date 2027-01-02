@@ -1169,7 +1169,7 @@ class Echo2StaticDecoder(nn.Module):
         self.register_buffer("tok_buf", torch.zeros(self.batch_size, 1, device=dev, dtype=torch.long), persistent=False)
         self.register_buffer("pos_buf", torch.zeros(1, device=dev, dtype=torch.long), persistent=False)
         idx = torch.arange(self.max_cache_len, device=dev)
-        self.register_buffer("mask_table", idx.unsqueeze(0) >= idx.unsqueeze(1), persistent=False)  # [clen, clen] bool
+        self.register_buffer("mask_table", idx.unsqueeze(0) <= idx.unsqueeze(1), persistent=False)  # [clen, clen] bool
 
     def _step_once(self) -> None:
         attn_mask = self.mask_table.index_select(0, self.pos_buf).view(1, 1, 1, self.max_cache_len)

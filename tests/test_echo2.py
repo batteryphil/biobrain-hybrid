@@ -106,9 +106,14 @@ def test_echo2_static_decoder_matches_generate() -> None:
     torch.manual_seed(13)
     cfg = Echo2Config.from_preset("etz_tiny")
     m = Echo2ForCausalLM(cfg).eval()
-    prompt = torch.randint(0, 256, (1, 9))
-    ref = m.generate(prompt, max_new_tokens=8, temperature=0.0, eos_token_id=None)[:, 9:]
+    prompt = torch.randint(0, 256, (1, 14))
+    ref = m.generate(prompt, max_new_tokens=12, temperature=0.0, eos_token_id=None)[:, 14:]
     dec = Echo2StaticDecoder(m, batch_size=1, max_cache_len=32)
+    # Explicit causal mask regression check: row `pos` attends strictly to [0..pos]
+    for pos in (0, 1, 13, 31):
+        assert dec.mask_table[pos, : pos + 1].all(), f"mask_table dropped past token at pos={pos}"
+        if pos + 1 < dec.max_cache_len:
+            assert (~dec.mask_table[pos, pos + 1 :]).all(), f"mask_table leaked future slot at pos={pos}"
     dec.prefill(prompt)
-    got = dec.decode(8)
+    got = dec.decode(12)
     assert torch.equal(got, ref), f"Static decoder mismatch: {got.tolist()} vs {ref.tolist()}"
