@@ -655,7 +655,8 @@ def fused_stp_memory(
 ) -> torch.Tensor:
     if not q.is_cuda:
         return ref_stp_memory(q, k, v, a)
-    backend = os.environ.get("BIOBRAIN_STP_BACKEND", "chunked").lower()
+    default_backend = "triton" if getattr(torch.version, "hip", None) is not None else "chunked"
+    backend = os.environ.get("BIOBRAIN_STP_BACKEND", default_backend).lower()
     if backend == "chunked" and q.shape[2] >= 64:
         return chunked_stp_memory(q, k, v, a, chunk_size=64)
     _require_triton()
